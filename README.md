@@ -32,11 +32,12 @@ cargo run -- --machine --name Test --memory 4096 --cpus 4 --disk disk.qcow2 --cd
 cargo run -p virtualmachine-engine --example screenshot -- screen.bmp
 ```
 
-It runs several processors, a USB tablet (no mouse capture needed), AHCI SATA disks on
-qcow2 images, an Intel PRO/1000 card behind a built-in NAT, Intel HD Audio, VirtIO-GPU (3D
-through virglrenderer) or a Bochs display, and RAM above 4 GB. Machines set to UEFI boot
-OVMF (`--uefi --vars vars.fd`) with an HPET and a TPM 2.0; Windows Setup is still to be tried
-there.
+It runs several processors, a USB tablet (no mouse capture needed), SATA (AHCI) or IDE
+disks on qcow2 images, an Intel PRO/1000 card behind a built-in NAT, Intel HD Audio,
+VirtIO-GPU (3D through virglrenderer), a Bochs display or a standard VGA card (text mode and
+VGA graphics for DOS, old Windows, TempleOS), and RAM above 4 GB. The "Legacy" system type
+picks the VGA card and IDE. Machines set to UEFI boot OVMF (`--uefi --vars vars.fd`) with an
+HPET and a TPM 2.0; Windows Setup is still to be tried there.
 
 The window has VirtualBox's menus and host key (Right Ctrl): pause, reset, ACPI shutdown,
 screenshots, full screen, scaling, resolution, disc changes, mouse capture. SeaBIOS, its

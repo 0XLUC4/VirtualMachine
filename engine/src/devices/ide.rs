@@ -503,6 +503,14 @@ impl Channel {
                 self.device = self.device & 0xF0 | (last >> 24) as u8 & 0x0F;
                 self.done();
             }
+            0x27 => {
+                // READ NATIVE MAX ADDRESS EXT: TempleOS sizes 48-bit disks with it.
+                let last = drive.sectors().saturating_sub(1);
+                for (register, shift) in [(&mut self.lba_low, 0), (&mut self.lba_mid, 8), (&mut self.lba_high, 16)] {
+                    *register = [(last >> shift) as u8, (last >> (shift + 24)) as u8];
+                }
+                self.done();
+            }
             _ => self.abort(),
         }
     }

@@ -11,10 +11,12 @@ use gpui_kit::*;
 
 use crate::theme::{Palette, alpha};
 use crate::ui::{button, icon, memory_mb, primary_button, segment, segments};
-use crate::vm::{self, Clipboard, Config, Graphics, Machine, Os};
+use crate::vm::{self, Clipboard, Config, Graphics, Machine, Os, Storage};
 
 const MAX_DISK_GB: u32 = 2048;
 const MIN_MEMORY_MB: u32 = 256;
+/// Refresh rates offered besides following the host's monitor.
+const REFRESH_RATES: [u32; 8] = [60, 75, 100, 120, 144, 165, 240, 360];
 /// The display resolutions offered, as the machine window's View menu.
 const RESOLUTIONS: [(u32, u32); 7] = [
     (1024, 768),
@@ -103,8 +105,11 @@ pub struct VmForm {
     network: bool,
     audio: bool,
     resolution: (u32, u32),
+    /// None follows the host's monitor.
+    refresh_hz: Option<u32>,
     graphics: Graphics,
     acceleration_3d: bool,
+    storage: Storage,
     clipboard: Clipboard,
     name: Entity<InputState>,
     iso: Entity<InputState>,
@@ -166,8 +171,10 @@ impl VmForm {
             network: config.network,
             audio: config.audio,
             resolution: config.resolution.unwrap_or(RESOLUTIONS[0]),
+            refresh_hz: config.refresh_hz,
             graphics: config.graphics(),
             acceleration_3d: config.acceleration_3d,
+            storage: config.storage,
             clipboard: config.clipboard,
             name,
             iso,
@@ -247,6 +254,8 @@ impl VmForm {
             Self::set_amount(&self.disk, defaults.disk_gb, window, cx);
             self.uefi = defaults.uefi && vm::uefi_available();
             self.graphics = defaults.graphics();
+            self.storage = defaults.storage;
+            self.acceleration_3d = defaults.acceleration_3d;
         }
         cx.notify();
     }
@@ -331,7 +340,9 @@ impl VmForm {
             network: self.network,
             audio: self.audio,
             resolution: Some(self.resolution),
+            refresh_hz: self.refresh_hz,
             graphics: Some(self.graphics),
+            storage: self.storage,
             shared_folder,
             clipboard: self.clipboard,
             acceleration_3d: self.acceleration_3d,
@@ -541,6 +552,45 @@ impl VmForm {
                     cx.notify();
                 }))
         }));
+        let monitor = vm::monitor_refresh_rate();
+        let rate_chip = |id: SharedString, label: String, rate: Option<u32>, chosen: bool| {
+            div()
+                .id(id)
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .border_1()
+                .text_sm()
+                .cursor_pointer()
+                .map(|this| {
+                    if chosen {
+                        this.border_color(p.text).bg(p.selected)
+                    } else {
+                        this.border_color(p.border).text_color(p.text_dim)
+                    }
+                })
+                .child(label)
+                .on_click(cx.listener(move |form, _, _, cx| {
+                    form.refresh_hz = rate;
+                    cx.notify();
+                }))
+        };
+        let monitor_label = match monitor {
+            Some(hz) => format!("Monitor ({hz} Hz)"),
+            None => "Monitor".to_owned(),
+        };
+        let rates = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(rate_chip("refresh-monitor".into(), monitor_label, None, self.refresh_hz.is_none()))
+            .children(REFRESH_RATES.iter().map(|&hz| {
+                rate_chip(
+                    SharedString::from(format!("refresh-{hz}")),
+                    format!("{hz} Hz"),
+                    Some(hz),
+                    self.refresh_hz == Some(hz),
+                )
+            }));
         let controller = segments(p).children(Graphics::ALL.iter().enumerate().map(|(index, &graphics)| {
             segment(("graphics", index), graphics.label(), self.graphics == graphics, p).on_click(cx.listener(
                 move |form, _, _, cx| {
@@ -572,6 +622,12 @@ impl VmForm {
                 p,
             ))
             .child(Self::field(
+                "Refresh rate",
+                Some("What the guest's monitor offers: following your screen gives the guest its full smoothness (240 Hz on a 240 Hz screen).".to_owned()),
+                rates,
+                p,
+            ))
+            .child(Self::field(
                 "Graphics controller",
                 Some(match self.graphics {
                     Graphics::VirtioGpu => {
@@ -580,6 +636,10 @@ impl VmForm {
                     }
                     Graphics::Bochs => {
                         "A plain framebuffer every system drives (Windows, older systems). The window scales the screen to fit. 64 MB video memory."
+                            .to_owned()
+                    }
+                    Graphics::StandardVga => {
+                        "A VGA compatible card: text mode and VGA graphics for DOS, old Windows, TempleOS and hobby systems, plus high resolutions through VBE. 64 MB video memory."
                             .to_owned()
                     }
                 }),
@@ -601,6 +661,18 @@ impl VmForm {
                     .on_click(cx.listener(|form, _, window, cx| form.browse(window, cx))),
             );
         let min_disk = self.disk.slider.read(cx).min_value() as u32;
+        let controller = segments(p).children(Storage::ALL.iter().enumerate().map(|(index, &storage)| {
+            segment(("storage", index), storage.label(), self.storage == storage, p).on_click(cx.listener(
+                move |form, _, _, cx| {
+                    form.storage = storage;
+                    cx.notify();
+                },
+            ))
+        }));
+        let controller_note = match self.storage {
+            Storage::Ahci => "Fast, for modern systems (Windows, Linux).",
+            Storage::Ide => "For systems without an AHCI driver: DOS, old Windows, TempleOS.",
+        };
         v_flex()
             .gap_5()
             .child(Self::field(
@@ -617,6 +689,12 @@ impl VmForm {
                     "Can grow, never shrink. Extend the partition in the guest after.".to_owned()
                 }),
                 Self::slider(&self.disk, "GB", (format!("{min_disk} GB"), format!("{MAX_DISK_GB} GB")), p),
+                p,
+            ))
+            .child(Self::field(
+                "Controller",
+                Some(format!("{controller_note} A system installed on one may not start on the other.")),
+                controller,
                 p,
             ))
     }

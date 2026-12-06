@@ -6986,6 +6986,7 @@ dependencies = [
  "sysinfo",
  "virtualmachine-engine",
  "virtualmachine-vm",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

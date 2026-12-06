@@ -31,6 +31,8 @@ pub mod memory;
 #[cfg(windows)]
 pub mod net;
 #[cfg(windows)]
+pub mod stats;
+#[cfg(windows)]
 pub mod vm;
 #[cfg(windows)]
 mod whp;

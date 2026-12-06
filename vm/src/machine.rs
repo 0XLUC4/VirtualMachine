@@ -29,12 +29,16 @@ pub struct Uefi {
 }
 
 impl Firmware {
-    /// From the firmware folder (see `firmware::path`).
-    pub fn find(uefi: bool) -> Result<Self, String> {
+    /// From the firmware folder (see `firmware::path`), with the video BIOS of `graphics`.
+    pub fn find(uefi: bool, graphics: Graphics) -> Result<Self, String> {
         let read = |name: &str| firmware::read(name).map_err(|err| err.to_string());
+        let video_bios = match graphics {
+            Graphics::StandardVga => firmware::VGA_BIOS,
+            Graphics::Bochs | Graphics::VirtioGpu => firmware::VIDEO_BIOS,
+        };
         Ok(Self {
             bios: read(firmware::BIOS)?,
-            video_bios: read(firmware::VIDEO_BIOS)?,
+            video_bios: read(video_bios)?,
             uefi: match uefi {
                 true => Some(Uefi {
                     code: read(firmware::UEFI_CODE)?,
@@ -80,6 +84,8 @@ pub struct Setup {
     /// Where the guest's clipboard events go (the clipboard thread).
     pub clipboard: Sender<ClipboardEvent>,
     pub graphics: Graphics,
+    /// What the drives hang on: AHCI, or IDE for systems without an AHCI driver.
+    pub storage: devices::StorageController,
     /// 3D acceleration (virgl) on the virtio GPU, when virglrenderer starts.
     pub virgl: bool,
     /// Rung when the virtio GPU shows a new picture or pointer: the window redraws at once.
@@ -255,11 +261,9 @@ fn boot(setup: &Setup, shared: &Shared) -> Result<Stop, String> {
         sound: setup.sound.clone().map(|speaker| Box::new(speaker) as Box<dyn devices::hda::AudioOut>),
         shared_folder: setup.shared_folder.clone().map(|folder| (SHARE_TAG.to_owned(), folder)),
         clipboard: Some(setup.clipboard.clone()),
-        // UEFI machines get what Windows 11 asks for: a TPM. All get AHCI, which OVMF
-        // reads discs from by DMA (its IDE driver reads them a word per exit) and which
-        // costs fewer exits than IDE under SeaBIOS and Linux too.
+        // UEFI machines get what Windows 11 asks for: a TPM.
         tpm: firmware.uefi.is_some(),
-        storage: devices::StorageController::Ahci,
+        storage: setup.storage,
         graphics: setup.graphics,
         virgl: setup.virgl,
         ..Default::default()

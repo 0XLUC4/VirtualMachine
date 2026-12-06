@@ -19,6 +19,9 @@ pub const GATEWAY_MAC: Mac = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
 
 const MSS: usize = 1460;
 const WINDOW: u16 = 65535;
+/// Most bytes in flight to the guest: what the network card's queue and receive ring hold
+/// without dropping, well past the 64 KB a window without scaling allows.
+const MAX_IN_FLIGHT: usize = 128 * MSS;
 const POLL: Duration = Duration::from_millis(2);
 const RETRANSMIT: Duration = Duration::from_millis(300);
 const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -79,6 +82,9 @@ struct TcpFlow {
     send_unacked: u32,
     send_next: u32,
     guest_window: u32,
+    /// The guest's window scale, when it offered one: windows are then scaled both ways
+    /// (ours by 0).
+    guest_scale: Option<u8>,
     /// Bytes sent and not yet acknowledged, from `send_unacked`.
     unacked: Vec<u8>,
     /// Bytes from the guest not yet written to the host.
@@ -308,7 +314,8 @@ impl Nat {
         }
         if !self.tcp.contains_key(&key) {
             if flags & packet::TCP_SYN != 0 && flags & packet::TCP_ACK == 0 {
-                self.tcp_open(key, sequence, window as u16);
+                let scale = packet::window_scale(segment.get(20..offset).unwrap_or(&[]));
+                self.tcp_open(key, sequence, window as u16, scale);
             } else if flags & packet::TCP_ACK != 0 {
                 // A segment of a connection this NAT does not know: reset it.
                 let reset = packet::tcp((destination, port), (GUEST, guest_port), acknowledgment, 0, packet::TCP_RST, 0, None, &[]);
@@ -329,14 +336,14 @@ impl Nat {
                         flow.receive_next,
                         packet::TCP_SYN | packet::TCP_ACK,
                         WINDOW,
-                        Some(MSS as u16),
+                        Some((MSS as u16, flow.guest_scale.map(|_| 0))),
                         &[],
                     );
                     (self.deliver)(packet::ethernet(self.guest_mac, GATEWAY_MAC, packet::ETHERTYPE_IPV4, &syn_ack));
                 }
                 return;
             }
-            flow.guest_window = window;
+            flow.guest_window = window << flow.guest_scale.unwrap_or(0);
             if flags & packet::TCP_ACK != 0 {
                 let acked = acknowledgment.wrapping_sub(flow.send_unacked);
                 let in_flight = flow.send_next.wrapping_sub(flow.send_unacked);
@@ -372,7 +379,7 @@ impl Nat {
         }
     }
 
-    fn tcp_open(&mut self, key: TcpKey, sequence: u32, window: u16) {
+    fn tcp_open(&mut self, key: TcpKey, sequence: u32, window: u16, scale: Option<u8>) {
         let (guest_port, destination, port) = key;
         let (sender, receiver) = mpsc::channel();
         let target = SocketAddr::V4(SocketAddrV4::new(host_address(destination), port));
@@ -391,6 +398,7 @@ impl Nat {
                 send_unacked: start.wrapping_add(1),
                 send_next: start.wrapping_add(1),
                 guest_window: u32::from(window),
+                guest_scale: scale,
                 unacked: Vec::new(),
                 to_host: Vec::new(),
                 host_done: false,
@@ -463,7 +471,7 @@ impl Nat {
                             flow.receive_next,
                             packet::TCP_SYN | packet::TCP_ACK,
                             WINDOW,
-                            Some(MSS as u16),
+                            Some((MSS as u16, flow.guest_scale.map(|_| 0))),
                             &[],
                         ));
                         flow.state = TcpState::Established(stream);
@@ -504,9 +512,13 @@ impl Nat {
                 flow.shut = true;
             }
             // Host to guest, within the guest's window.
-            let in_flight = flow.send_next.wrapping_sub(flow.send_unacked) as usize;
-            let room = (flow.guest_window as usize).saturating_sub(in_flight).min(buffer.len());
-            if !flow.host_done && room > 0 {
+            let window = (flow.guest_window as usize).min(MAX_IN_FLIGHT);
+            while !flow.host_done {
+                let in_flight = flow.send_next.wrapping_sub(flow.send_unacked) as usize;
+                let room = window.saturating_sub(in_flight).min(buffer.len());
+                if room == 0 {
+                    break;
+                }
                 match stream.read(&mut buffer[..room]) {
                     Ok(0) => flow.host_done = true,
                     Ok(length) => {
@@ -528,7 +540,7 @@ impl Nat {
                         }
                         flow.unacked.extend_from_slice(&buffer[..length]);
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => flow.host_done = true,
                 }
             }
@@ -549,7 +561,7 @@ impl Nat {
             }
             // Lost on the way in (a full receive ring): send again from the oldest byte.
             if !flow.unacked.is_empty() && flow.last_progress.elapsed() > RETRANSMIT {
-                let window = (flow.guest_window as usize).max(MSS);
+                let window = (flow.guest_window as usize).clamp(MSS, MAX_IN_FLIGHT);
                 let mut sequence = flow.send_unacked;
                 for chunk in flow.unacked[..flow.unacked.len().min(window)].chunks(MSS) {
                     out.push(packet::tcp(
@@ -693,7 +705,7 @@ mod tests {
         let (mut nat, frames) = nat();
         let gateway = (GATEWAY, port);
         let guest = (GUEST, 40_000);
-        from_guest(&mut nat, packet::tcp(guest, gateway, 1000, 0, packet::TCP_SYN, 65535, Some(1460), &[]));
+        from_guest(&mut nat, packet::tcp(guest, gateway, 1000, 0, packet::TCP_SYN, 65535, Some((1460, None)), &[]));
         let start = Instant::now();
         let syn_ack = loop {
             nat.poll();

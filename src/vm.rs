@@ -27,16 +27,19 @@ pub enum Os {
     Linux,
     Windows,
     Other,
+    /// DOS, old Windows, TempleOS and other hobby systems: standard VGA and IDE.
+    Legacy,
 }
 
 impl Os {
-    pub const ALL: [Os; 3] = [Os::Linux, Os::Windows, Os::Other];
+    pub const ALL: [Os; 4] = [Os::Linux, Os::Windows, Os::Other, Os::Legacy];
 
     pub fn label(self) -> &'static str {
         match self {
             Os::Linux => "Linux",
             Os::Windows => "Windows",
             Os::Other => "Other",
+            Os::Legacy => "Legacy",
         }
     }
 
@@ -45,6 +48,7 @@ impl Os {
             Os::Linux => "app/square-terminal.svg",
             Os::Windows => "app/app-window.svg",
             Os::Other => "app/box.svg",
+            Os::Legacy => "app/cpu.svg",
         }
     }
 
@@ -54,7 +58,10 @@ impl Os {
             Os::Linux => (4096, 2, 32, false),
             Os::Windows => (8192, 4, 80, true),
             Os::Other => (2048, 2, 16, false),
+            // 2 GB: the largest FAT16 disk DOS formats.
+            Os::Legacy => (1024, 1, 2, false),
         };
+        let legacy = self == Os::Legacy;
         Config {
             name: String::new(),
             os: self,
@@ -66,10 +73,12 @@ impl Os {
             network: true,
             audio: true,
             resolution: None,
-            graphics: None,
+            refresh_hz: None,
+            graphics: legacy.then_some(Graphics::StandardVga),
+            storage: if legacy { Storage::Ide } else { Storage::Ahci },
             shared_folder: None,
             clipboard: Clipboard::Bidirectional,
-            acceleration_3d: true,
+            acceleration_3d: !legacy,
         }
     }
 
@@ -79,8 +88,12 @@ impl Os {
             "linux", "ubuntu", "debian", "fedora", "arch", "mint", "manjaro", "opensuse", "alpine",
             "kali", "centos", "rocky", "alma", "nixos", "pop-os", "endeavour",
         ];
+        const LEGACY: [&str; 9] =
+            ["templeos", "freedos", "msdos", "ms-dos", "kolibri", "menuet", "win95", "win98", "winme"];
         let name = file_name.to_lowercase();
-        if name.starts_with("win") || name.contains("windows") {
+        if LEGACY.iter().any(|system| name.contains(system)) {
+            Os::Legacy
+        } else if name.starts_with("win") || name.contains("windows") {
             Os::Windows
         } else if LINUX.iter().any(|distro| name.contains(distro)) {
             Os::Linux
@@ -108,9 +121,15 @@ pub struct Config {
     /// The screen's native resolution.
     #[serde(default)]
     pub resolution: Option<(u32, u32)>,
+    /// The refresh rate the guest's monitor offers, in Hz; none follows the host's monitor.
+    #[serde(default)]
+    pub refresh_hz: Option<u32>,
     /// The graphics card; none picks the system's usual one.
     #[serde(default)]
     pub graphics: Option<Graphics>,
+    /// What the disk and CD/DVD drive hang on.
+    #[serde(default)]
+    pub storage: Storage,
     /// A host folder the guest mounts with 9P.
     #[serde(default)]
     pub shared_folder: Option<PathBuf>,
@@ -128,6 +147,7 @@ impl Config {
         self.graphics.unwrap_or(match self.os {
             Os::Linux => Graphics::VirtioGpu,
             Os::Windows | Os::Other => Graphics::Bochs,
+            Os::Legacy => Graphics::StandardVga,
         })
     }
 }
@@ -140,15 +160,19 @@ pub enum Graphics {
     VirtioGpu,
     /// bochs-display alone: a plain framebuffer, for systems without a virtio GPU driver.
     Bochs,
+    /// A standard VGA card (QEMU's `-vga std`): VGA text and graphics modes, for DOS, old and
+    /// hobby systems, plus the Bochs VBE modes.
+    StandardVga,
 }
 
 impl Graphics {
-    pub const ALL: [Graphics; 2] = [Graphics::VirtioGpu, Graphics::Bochs];
+    pub const ALL: [Graphics; 3] = [Graphics::VirtioGpu, Graphics::Bochs, Graphics::StandardVga];
 
     pub fn label(self) -> &'static str {
         match self {
             Graphics::VirtioGpu => "VirtIO-GPU",
             Graphics::Bochs => "Bochs",
+            Graphics::StandardVga => "Standard VGA",
         }
     }
 
@@ -157,6 +181,37 @@ impl Graphics {
         match self {
             Graphics::VirtioGpu => "virtio-gpu",
             Graphics::Bochs => "bochs",
+            Graphics::StandardVga => "vga",
+        }
+    }
+}
+
+/// The storage controller, as VirtualBox's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Storage {
+    /// AHCI: OVMF reads discs from it by DMA (its IDE driver reads them a word per exit), and
+    /// it costs fewer exits than IDE under SeaBIOS and Linux too.
+    #[default]
+    Ahci,
+    /// IDE, for systems without an AHCI driver (DOS, old Windows, TempleOS).
+    Ide,
+}
+
+impl Storage {
+    pub const ALL: [Storage; 2] = [Storage::Ahci, Storage::Ide];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Storage::Ahci => "AHCI (SATA)",
+            Storage::Ide => "IDE (PATA)",
+        }
+    }
+
+    /// The machine window's `--storage` value.
+    fn argument(self) -> &'static str {
+        match self {
+            Storage::Ahci => "ahci",
+            Storage::Ide => "ide",
         }
     }
 }
@@ -402,6 +457,9 @@ impl Machine {
         if self.config.uefi {
             command.arg("--uefi").arg("--vars").arg(self.vars());
         }
+        if let Some(hz) = self.config.refresh_hz {
+            command.arg("--refresh").arg(hz.to_string());
+        }
         if let Some((width, height)) = self.config.resolution {
             command.arg("--resolution").arg(format!("{width}x{height}"));
         }
@@ -410,6 +468,7 @@ impl Machine {
         }
         command.arg("--clipboard").arg(self.config.clipboard.argument());
         command.arg("--graphics").arg(self.config.graphics().argument());
+        command.arg("--storage").arg(self.config.storage.argument());
         if self.config.graphics() == Graphics::VirtioGpu && self.config.acceleration_3d {
             command.arg("--3d");
         }
@@ -497,6 +556,24 @@ pub fn run_info(dir: &Path) -> Option<RunInfo> {
     serde_json::from_str(&fs::read_to_string(run_file(dir)).ok()?).ok()
 }
 
+/// The host's main monitor refresh rate in Hz, when the system says.
+#[cfg(windows)]
+pub fn monitor_refresh_rate() -> Option<u32> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: a DEVMODEW with its size set; null means the main display.
+    let found = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    (found != 0 && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+}
+
+#[cfg(not(windows))]
+pub fn monitor_refresh_rate() -> Option<u32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,6 +583,15 @@ mod tests {
         assert_eq!(Os::guess("Win11_24H2_French_x64.iso"), Os::Windows);
         assert_eq!(Os::guess("ubuntu-24.04-desktop-amd64.iso"), Os::Linux);
         assert_eq!(Os::guess("freebsd-14.iso"), Os::Other);
+        assert_eq!(Os::guess("TempleOS.ISO"), Os::Legacy);
+    }
+
+    #[test]
+    fn legacy_systems_get_vga_and_ide() {
+        let config = Os::Legacy.defaults();
+        assert_eq!((config.graphics(), config.storage), (Graphics::StandardVga, Storage::Ide));
+        assert!(!config.uefi && !config.acceleration_3d);
+        assert_eq!(Os::Linux.defaults().storage, Storage::Ahci);
     }
 
     #[test]
@@ -524,6 +610,7 @@ mod tests {
             let config: Config = serde_json::from_str(&json).unwrap();
             assert_eq!(config.name, "Old");
             assert!(config.network && config.acceleration_3d);
+            assert_eq!(config.storage, Storage::Ahci);
         }
     }
 

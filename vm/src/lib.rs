@@ -20,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use virtualmachine_engine::devices::virtio::gpu::Display;
-use virtualmachine_engine::devices::{Graphics, Screen};
+use virtualmachine_engine::devices::{Graphics, Screen, StorageController};
 use host::{HostCursor, PointerImage};
 use keymap::{DELETE, LEFT_ALT, LEFT_CONTROL, LEFT_SHIFT, ScanCode};
 use machine::{Firmware, Setup, Shared};
@@ -1199,7 +1199,7 @@ fn window_controls(window: &Window) -> impl IntoElement {
         .child(control("close", "✕", WindowControlArea::Close))
 }
 
-const USAGE: &str = "usage: virtualmachine --machine [--name NAME] [--cdrom image.iso] [--disk image.qcow2] [--memory MB] [--cpus N] [--resolution WxH] [--no-network] [--uefi] [--vars vars.qcow2] [--no-audio] [--share FOLDER] [--clipboard disabled|host-to-guest|guest-to-host|bidirectional] [--graphics virtio-gpu|bochs] [--3d]";
+const USAGE: &str = "usage: virtualmachine --machine [--name NAME] [--cdrom image.iso] [--disk image.qcow2] [--memory MB] [--cpus N] [--resolution WxH] [--refresh HZ] [--no-network] [--uefi] [--vars vars.qcow2] [--no-audio] [--share FOLDER] [--clipboard disabled|host-to-guest|guest-to-host|bidirectional] [--graphics virtio-gpu|bochs|vga] [--storage ahci|ide] [--3d]";
 
 /// The command line.
 struct Arguments {
@@ -1209,6 +1209,8 @@ struct Arguments {
     memory_mb: u64,
     cpus: u32,
     resolution: (u32, u32),
+    /// The guest monitor's refresh rate; none follows the host's.
+    refresh_hz: Option<u32>,
     network: bool,
     /// Boot OVMF (UEFI) rather than SeaBIOS, its variables in `vars`.
     uefi: bool,
@@ -1217,6 +1219,8 @@ struct Arguments {
     share: Option<PathBuf>,
     clipboard: clipboard::Mode,
     graphics: Graphics,
+    /// What the disk and CD/DVD drive hang on.
+    storage: StorageController,
     /// 3D acceleration (virgl) on the virtio GPU.
     virgl: bool,
 }
@@ -1229,6 +1233,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
         memory_mb: 2048,
         cpus: 1,
         resolution: virtualmachine_engine::devices::display::DEFAULT_RESOLUTION,
+        refresh_hz: None,
         network: true,
         uefi: false,
         vars: None,
@@ -1236,6 +1241,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
         share: None,
         clipboard: clipboard::Mode::default(),
         graphics: Graphics::Bochs,
+        storage: StorageController::Ahci,
         virgl: false,
     };
     let mut arguments = arguments.into_iter();
@@ -1264,7 +1270,15 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
                 parsed.graphics = match value()?.as_str() {
                     "virtio-gpu" => Graphics::VirtioGpu,
                     "bochs" => Graphics::Bochs,
-                    _ => return Err(format!("--graphics takes virtio-gpu or bochs\n{USAGE}")),
+                    "vga" => Graphics::StandardVga,
+                    _ => return Err(format!("--graphics takes virtio-gpu, bochs or vga\n{USAGE}")),
+                };
+            }
+            "--storage" => {
+                parsed.storage = match value()?.as_str() {
+                    "ahci" => StorageController::Ahci,
+                    "ide" => StorageController::Ide,
+                    _ => return Err(format!("--storage takes ahci or ide\n{USAGE}")),
                 };
             }
             "--memory" => {
@@ -1277,6 +1291,12 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
                     .parse()
                     .map_err(|_| format!("--cpus takes a number
 {USAGE}"))?;
+            }
+            "--refresh" => {
+                let hz: u32 = value()?
+                    .parse()
+                    .map_err(|_| format!("--refresh takes a rate in Hz\n{USAGE}"))?;
+                parsed.refresh_hz = Some(hz);
             }
             "--resolution" => {
                 let text = value()?;
@@ -1300,10 +1320,10 @@ fn fail(message: &str) -> ! {
 /// Runs one machine in its window until the window closes. `arguments` follow `--machine`.
 pub fn run(arguments: Vec<String>) {
     let arguments = parse_arguments(arguments).unwrap_or_else(|err| fail(&err));
-    if let Some(hz) = host::refresh_rate() {
+    if let Some(hz) = arguments.refresh_hz.or_else(host::refresh_rate) {
         virtualmachine_engine::devices::display::set_refresh_rate(hz);
     }
-    let firmware = Firmware::find(arguments.uefi).unwrap_or_else(|err| fail(&err));
+    let firmware = Firmware::find(arguments.uefi, arguments.graphics).unwrap_or_else(|err| fail(&err));
     if !virtualmachine_engine::available() {
         fail("turn on \"Windows Hypervisor Platform\" in Windows features");
     }
@@ -1321,6 +1341,7 @@ pub fn run(arguments: Vec<String>) {
         shared_folder: arguments.share.clone(),
         clipboard: clipboard_events,
         graphics: arguments.graphics,
+        storage: arguments.storage,
         virgl: arguments.virgl,
         frames,
     };
@@ -1375,7 +1396,7 @@ pub fn run(arguments: Vec<String>) {
 #[cfg(test)]
 mod tests {
     // Not a glob: GPUI's prelude has its own `test` attribute.
-    use super::{Arguments, Graphics, parse_arguments};
+    use super::{Arguments, Graphics, StorageController, parse_arguments};
 
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {
         parse_arguments(arguments.iter().map(|argument| (*argument).to_owned()).collect())
@@ -1386,9 +1407,17 @@ mod tests {
         assert_eq!(parse(&[]).unwrap().graphics, Graphics::Bochs);
         assert_eq!(parse(&["--graphics", "virtio-gpu"]).unwrap().graphics, Graphics::VirtioGpu);
         assert_eq!(parse(&["--graphics", "bochs"]).unwrap().graphics, Graphics::Bochs);
-        assert!(parse(&["--graphics", "vga"]).is_err());
+        assert_eq!(parse(&["--graphics", "vga"]).unwrap().graphics, Graphics::StandardVga);
+        assert!(parse(&["--graphics", "cirrus"]).is_err());
         assert!(parse(&["--graphics"]).is_err());
         assert!(!parse(&[]).unwrap().virgl);
         assert!(parse(&["--graphics", "virtio-gpu", "--3d"]).unwrap().virgl);
+    }
+
+    #[test]
+    fn storage_controller_from_the_command_line() {
+        assert_eq!(parse(&[]).unwrap().storage, StorageController::Ahci);
+        assert_eq!(parse(&["--storage", "ide"]).unwrap().storage, StorageController::Ide);
+        assert!(parse(&["--storage", "scsi"]).is_err());
     }
 }

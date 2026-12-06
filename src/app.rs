@@ -674,7 +674,8 @@ impl VirtualMachine {
             .min_w(px(DETAILS_COLUMN))
             .gap_4()
             .child(card("app/hard-drive.svg", "Storage", &p, [
-                ("Disk", format!("{} GB SATA (AHCI)", config.disk_gb)),
+                ("Disk", format!("{} GB", config.disk_gb)),
+                ("Controller", config.storage.label().to_owned()),
                 ("Used on host", gib(machine.disk_used())),
                 ("Optical drive", iso),
             ]))

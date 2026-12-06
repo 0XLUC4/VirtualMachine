@@ -187,10 +187,12 @@ impl E1000 {
             .with_device(Card(card))
     }
 
-    /// A frame from the network for the guest.
-    pub fn receive(&mut self, frame: Vec<u8>) {
-        if self.incoming.len() < 256 {
-            self.incoming.push_back(frame);
+    /// Frames from the network for the guest: one interrupt for the lot.
+    pub fn receive(&mut self, frames: impl IntoIterator<Item = Vec<u8>>) {
+        for frame in frames {
+            if self.incoming.len() < 256 {
+                self.incoming.push_back(frame);
+            }
         }
         self.deliver();
     }
@@ -217,7 +219,7 @@ impl E1000 {
             return;
         }
         let mut delivered = false;
-        while let Some(frame) = self.incoming.front() {
+        while !self.incoming.is_empty() {
             let head = self.registers[RDH / 4] % count;
             let tail = self.registers[RDT / 4] % count;
             if head == tail {
@@ -231,8 +233,8 @@ impl E1000 {
                 break;
             }
             let buffer = u64::from_le_bytes(entry[0..8].try_into().expect("8 bytes"));
+            let Some(mut data) = self.incoming.pop_front() else { break };
             // Short frames are padded to Ethernet's minimum; the card strips nothing.
-            let mut data = frame.clone();
             if data.len() < 60 {
                 data.resize(60, 0);
             }
@@ -246,7 +248,6 @@ impl E1000 {
             entry[13] = 0; // No errors.
             self.dma.write(descriptor, &entry);
             self.registers[RDH / 4] = (head + 1) % count;
-            self.incoming.pop_front();
             delivered = true;
         }
         if delivered {

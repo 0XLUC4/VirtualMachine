@@ -19,6 +19,7 @@ use crate::devices::{Interrupts, Pic, Pit, Power, PowerEvent, Uhci, VmMouse, vmm
 use crate::emulator::{Context, Emulator};
 use crate::error::{Error, Result};
 use crate::kick::{Canceller, Doorbell, Kicker};
+use crate::stats;
 
 /// How often a processor that handed HLT to the monitor looks for work again.
 const HALT_POLL: Duration = Duration::from_millis(1);
@@ -503,14 +504,25 @@ impl Machine<'_> {
         if let Some((inbox, card)) = &platform.network {
             let frames: Vec<Vec<u8>> = lock(inbox).drain(..).collect();
             if !frames.is_empty() {
-                let mut card = lock(card);
-                for frame in frames {
-                    card.receive(frame);
-                }
+                lock(card).receive(frames);
             }
         }
         let sound_deadline = platform.sound.as_ref().and_then(|hda| lock(hda).run(now));
         [pit_deadline, usb_deadline, hpet_deadline, sound_deadline].into_iter().flatten().min()
+    }
+}
+
+/// What `stats` counts an exit as.
+fn exit_key(exit: &WHV_RUN_VP_EXIT_CONTEXT) -> stats::Key {
+    match exit.ExitReason {
+        // SAFETY: an I/O port exit carries this variant.
+        WHvRunVpExitReasonX64IoPortAccess => stats::Key::Port(unsafe { exit.Anonymous.IoPortAccess.PortNumber }),
+        // SAFETY: a memory access exit carries this one.
+        WHvRunVpExitReasonMemoryAccess => stats::Key::Mmio(unsafe { exit.Anonymous.MemoryAccess.Gpa } & !0xFFF),
+        WHvRunVpExitReasonX64Halt => stats::Key::Exit("halt"),
+        WHvRunVpExitReasonCanceled => stats::Key::Exit("cancelled"),
+        WHvRunVpExitReasonX64InterruptWindow => stats::Key::Exit("interrupt window"),
+        _ => stats::Key::Exit("other"),
     }
 }
 
@@ -525,12 +537,16 @@ impl Processor {
                 return Ok(Stop::Cancelled);
             }
             if boot {
+                let started = stats::start();
                 let deadline = machine.update_timers();
                 self.inject_pic(machine)?;
                 machine.kicker.set_deadline(deadline);
+                stats::finish(stats::Key::Cost("timers and 8259s"), started);
+                stats::report_if_due();
             }
             let exit = self.vcpu.run()?;
             machine.exits.fetch_add(1, Ordering::Relaxed);
+            let handling = stats::start();
             self.window_open = exit.ExitReason == WHvRunVpExitReasonX64InterruptWindow;
             let mut context = Context {
                 vcpu: &self.vcpu,
@@ -570,6 +586,9 @@ impl Processor {
                         rip: exit.VpContext.Rip,
                     });
                 }
+            }
+            if handling.is_some() {
+                stats::finish(exit_key(&exit), handling);
             }
         }
     }

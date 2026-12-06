@@ -11,6 +11,7 @@ All files were taken from the QEMU 10.2.0 for Windows installer (qemu.weilnetz.d
 |------|------------------|---------|
 | `bios-256k.bin` | SeaBIOS `rel-1.17.0` (prebuilt by qemu.org) | LGPL-3.0-only (`licenses/LGPL-3.0.txt`, `licenses/GPL-3.0.txt`) |
 | `vgabios-bochs-display.bin` | SeaVGABIOS `rel-1.17.0`, bochs-display build | LGPL-3.0-only |
+| `vgabios-stdvga.bin` | SeaVGABIOS `rel-1.17.0`, standard VGA build (QEMU's `-vga std`) | LGPL-3.0-only |
 | `edk2-x86_64-code.fd` | edk2 OVMF (x86_64), as built by QEMU 10.2.0 | BSD-2-Clause-Patent and bundled components (`licenses/edk2.txt`) |
 | `edk2-i386-vars.fd` | edk2 OVMF variable store template | BSD-2-Clause-Patent (`licenses/edk2.txt`) |
 | `libvirglrenderer-1.dll` | virglrenderer (MSYS2 build) | MIT (`licenses/virglrenderer.txt`) |

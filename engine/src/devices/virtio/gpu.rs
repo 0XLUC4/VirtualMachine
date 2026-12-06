@@ -146,6 +146,23 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// A control command's name, for `stats`.
+fn command_name(kind: u32) -> &'static str {
+    match kind {
+        SET_SCANOUT => "gpu set scanout",
+        RESOURCE_FLUSH => "gpu flush",
+        TRANSFER_TO_HOST_2D => "gpu transfer 2d",
+        RESOURCE_CREATE_2D | RESOURCE_CREATE_3D => "gpu create",
+        RESOURCE_UNREF => "gpu unref",
+        RESOURCE_ATTACH_BACKING => "gpu attach",
+        RESOURCE_DETACH_BACKING => "gpu detach",
+        TRANSFER_TO_HOST_3D => "gpu transfer to host 3d",
+        TRANSFER_FROM_HOST_3D => "gpu transfer from host 3d",
+        SUBMIT_3D => "gpu submit",
+        _ => "gpu other",
+    }
+}
+
 /// The 3D context a request runs in.
 fn context_id(request: &[u8]) -> u32 {
     u32_at(request, 16).unwrap_or(0)
@@ -262,7 +279,6 @@ pub struct Cursor {
 /// What scanout 0 shows: part of a resource.
 #[derive(Clone)]
 struct Scanout {
-    resource: u32,
     pixels: Arc<Mutex<Vec<u8>>>,
     /// The resource's width, in pixels.
     stride: u32,
@@ -316,11 +332,15 @@ pub struct Gpu {
     /// The 3D renderer, when the card has one.
     virgl: Option<Virgl>,
     resources_3d: HashMap<u32, Resource3d>,
-    /// Answers held until the host GPU passes their fence.
-    fenced: Vec<(u32, Chain, Vec<u8>)>,
+    /// Answers held until the host GPU passes their fence: fence, request, answer, and
+    /// when it was held (when `stats` counts).
+    fenced: Vec<(u32, Chain, Vec<u8>, Option<std::time::Instant>)>,
     /// The 3D resource SET_SCANOUT just read whole, unchanged since: the flush that follows
     /// in the same page flip has nothing to read.
     fresh: Option<u32>,
+    /// What scanout 0 shows, as the guest last set it: the window's `Output` follows once
+    /// the pixels are read back.
+    shown: Option<(u32, Rect)>,
 }
 
 /// An answer's type and the bytes after its header; or an error type.
@@ -353,11 +373,37 @@ impl Gpu {
             resources_3d: HashMap::new(),
             fenced: Vec::new(),
             fresh: None,
+            shown: None,
+        }
+    }
+
+    /// Changes what the window sees. With 3D, after the renderer's work queued so far (a
+    /// readback), so the picture never runs ahead of its pixels and the processor never
+    /// waits for the host GPU.
+    fn present(&self, change: impl FnOnce(&mut Output) + Send + 'static) {
+        let output = self.output.clone();
+        let apply = move || change(&mut lock(&output));
+        match &self.virgl {
+            Some(virgl) => virgl.then(apply),
+            None => apply(),
+        }
+    }
+
+    /// The display goes dark when `id` (or anything, with None) was shown.
+    fn hide(&mut self, id: Option<u32>) {
+        if self.shown.is_some_and(|(shown, _)| id.is_none_or(|id| id == shown)) {
+            self.shown = None;
+            self.present(|output| {
+                output.scanout = None;
+                output.frame += 1;
+                output.changed();
+            });
         }
     }
 
     /// Runs one control command; returns the whole answer.
     fn control(&mut self, request: &[u8], dma: &Dma) -> Vec<u8> {
+        let started = crate::stats::start();
         let answer = match u32_at(request, 0) {
             Some(GET_DISPLAY_INFO) => Ok((OK_DISPLAY_INFO, self.display_info())),
             Some(GET_EDID) => self.edid(request),
@@ -383,6 +429,9 @@ impl Gpu {
             Some(SUBMIT_3D) => self.submit(request),
             _ => Err(ERR_UNSPEC),
         };
+        if started.is_some() {
+            crate::stats::finish(crate::stats::Key::Cost(command_name(u32_at(request, 0).unwrap_or(0))), started);
+        }
         let (kind, body) = answer.unwrap_or_else(|error| (error, Vec::new()));
         let mut bytes = header(kind, request);
         bytes.extend(body);
@@ -438,12 +487,7 @@ impl Gpu {
         let id = u32_at(request, HEADER).ok_or(ERR_INVALID_PARAMETER)?;
         let resource = self.resources.remove(&id).ok_or(ERR_INVALID_RESOURCE_ID)?;
         self.used -= resource.width as usize * resource.height as usize * 4;
-        let mut output = lock(&self.output);
-        if output.scanout.as_ref().is_some_and(|scanout| scanout.resource == id) {
-            output.scanout = None;
-            output.frame += 1;
-            output.changed();
-        }
+        self.hide(Some(id));
         nodata()
     }
 
@@ -456,10 +500,7 @@ impl Gpu {
         }
         if id == 0 || rect.is_empty() {
             // The driver turns the display off: the window goes back to the bochs side.
-            let mut output = lock(&self.output);
-            output.scanout = None;
-            output.frame += 1;
-            output.changed();
+            self.hide(None);
             return nodata();
         }
         let (pixels, width, height) = match (self.resources.get(&id), self.resources_3d.get_mut(&id)) {
@@ -472,15 +513,13 @@ impl Gpu {
         }
         self.read_back(id, rect);
         self.fresh = Some(id);
-        let mut output = lock(&self.output);
-        output.scanout = Some(Scanout {
-            resource: id,
-            pixels,
-            stride: width,
-            rect,
+        self.shown = Some((id, rect));
+        let scanout = Scanout { pixels, stride: width, rect };
+        self.present(move |output| {
+            output.scanout = Some(scanout);
+            output.damage = None;
+            output.damage(Rect { x: 0, y: 0, ..rect });
         });
-        output.damage = None;
-        output.damage(Rect { x: 0, y: 0, ..rect });
         nodata()
     }
 
@@ -490,16 +529,15 @@ impl Gpu {
         if !self.resources.contains_key(&id) && !self.resources_3d.contains_key(&id) {
             return Err(ERR_INVALID_RESOURCE_ID);
         }
-        // Only this thread changes the scanout: it stays as read while the picture is read
-        // back, with the window free to show the previous one.
-        let shown = lock(&self.output).scanout.as_ref().filter(|scanout| scanout.resource == id).map(|scanout| scanout.rect);
+        let shown = self.shown.filter(|&(shown, _)| shown == id).map(|(_, rect)| rect);
         let Some((shown, visible)) = shown.and_then(|shown| Some((shown, rect.intersect(&shown)?))) else {
             return nodata();
         };
         if self.fresh.take() != Some(id) {
             self.read_back(id, visible);
         }
-        lock(&self.output).damage(Rect { x: visible.x - shown.x, y: visible.y - shown.y, ..visible });
+        let damage = Rect { x: visible.x - shown.x, y: visible.y - shown.y, ..visible };
+        self.present(move |output| output.damage(damage));
         nodata()
     }
 
@@ -627,12 +665,7 @@ impl Gpu {
         let id = u32_at(request, HEADER).ok_or(ERR_INVALID_PARAMETER)?;
         self.resources_3d.remove(&id);
         self.virgl()?.unref(id);
-        let mut output = lock(&self.output);
-        if output.scanout.as_ref().is_some_and(|scanout| scanout.resource == id) {
-            output.scanout = None;
-            output.frame += 1;
-            output.changed();
-        }
+        self.hide(Some(id));
         nodata()
     }
 
@@ -688,8 +721,8 @@ impl Gpu {
         nodata()
     }
 
-    /// Brings `area` of a shown 3D resource's shadow up to date from the host GPU; nothing
-    /// for 2D resources, whose pixels are already here.
+    /// Has `area` of a shown 3D resource's shadow brought up to date from the host GPU, on
+    /// the renderer thread; nothing for 2D resources, whose pixels are already here.
     fn read_back(&self, id: u32, area: Rect) {
         let (Some(virgl), Some(resource)) = (&self.virgl, self.resources_3d.get(&id)) else {
             return;
@@ -698,21 +731,9 @@ impl Gpu {
             return;
         };
         let box3 = Box3 { x: area.x, y: area.y, z: 0, width: area.width, height: area.height, depth: 1 };
-        if !virgl.read(id, resource.width, box3, shadow.clone()) {
-            return;
-        }
         // BGRA and BGRX, what Mesa scans out, need nothing more.
-        let Some(order) = byte_order(resource.format).filter(|order| *order != [0, 1, 2, 3]) else {
-            return;
-        };
-        let mut pixels = lock(shadow);
-        let stride = resource.width as usize * 4;
-        for line in area.y as usize..(area.y + area.height) as usize {
-            let start = line * stride + area.x as usize * 4;
-            for pixel in pixels[start..start + area.width as usize * 4].as_chunks_mut::<4>().0 {
-                *pixel = order.map(|index| pixel[index]);
-            }
-        }
+        let order = byte_order(resource.format).filter(|order| *order != [0, 1, 2, 3]);
+        virgl.read(id, resource.width, box3, shadow.clone(), order);
     }
 
     /// With 3D, a fenced request waits for the host GPU: a fence goes after the work it
@@ -734,7 +755,8 @@ impl Gpu {
             .into_iter()
             .partition(|(fence, ..)| signalled.wrapping_sub(*fence) < 1 << 31);
         self.fenced = waiting;
-        for (_, chain, answer) in done {
+        for (_, chain, answer, held) in done {
+            crate::stats::finish(crate::stats::Key::Cost("gpu fence wait"), held);
             queues.answer(CONTROL, &chain, &answer);
         }
     }
@@ -800,7 +822,7 @@ impl VirtioDevice for Gpu {
                 CONTROL => {
                     let answer = self.control(&request, &queues.dma);
                     match self.fence(&request, &answer) {
-                        Some(fence) => self.fenced.push((fence, chain, answer)),
+                        Some(fence) => self.fenced.push((fence, chain, answer, crate::stats::start())),
                         None => queues.answer(queue, &chain, &answer),
                     }
                 }
@@ -822,6 +844,7 @@ impl VirtioDevice for Gpu {
         }
         self.resources_3d.clear();
         self.fenced.clear();
+        self.shown = None;
         let mut output = lock(&self.output);
         output.scanout = None;
         output.damage = None;

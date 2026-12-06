@@ -22,6 +22,7 @@ pub mod serial;
 pub mod tpm;
 mod port92;
 pub mod vmmouse;
+pub mod vga;
 pub mod virtio;
 pub mod power;
 
@@ -242,6 +243,9 @@ pub enum Graphics {
     /// virtio-vga: bochs-display for firmware, plus a virtio GPU with a hardware cursor and
     /// live resolution changes for Linux.
     VirtioGpu,
+    /// A standard VGA card (QEMU's `-vga std`): legacy VGA text and graphics modes for DOS,
+    /// old and hobby systems, plus bochs-display's VBE modes.
+    StandardVga,
 }
 
 /// What goes into a PC besides its chipset.
@@ -249,7 +253,8 @@ pub enum Graphics {
 pub struct PcConfig {
     /// Where the firmware's debug output goes.
     pub console: Console,
-    /// The ROM of the bochs-display card (`vgabios-bochs-display.bin` from SeaBIOS).
+    /// The graphics card's ROM: SeaBIOS's `vgabios-bochs-display.bin`, or
+    /// `vgabios-stdvga.bin` for the standard VGA card.
     pub video_bios: Option<Vec<u8>>,
     /// Drives: channel (0 primary, 1 secondary), unit (0 master, 1 slave), media.
     pub drives: Vec<(usize, usize, Media)>,
@@ -386,6 +391,14 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
             let (display, screen, gpu) =
                 virtio::gpu::virtio_vga(2, video_bios, resolution, virgl, dma.clone(), interrupts.clone(), doorbell.clone())?;
             (display, screen, Some(gpu))
+        }
+        Graphics::StandardVga => {
+            let (display, vga, screen) = vga::StdVga::function(2, video_bios, resolution, maps.clone())?;
+            let vga_id = bus.add(Shared(vga));
+            bus.map_ports(vga_id, vga::PORTS);
+            bus.map_ports(vga_id, vga::DISPI_PORTS);
+            bus.map_mmio(vga_id, vga::WINDOW);
+            (display, screen, None)
         }
     };
     pci_bus.add(display);

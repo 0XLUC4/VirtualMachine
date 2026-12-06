@@ -586,19 +586,36 @@ impl Virgl {
     }
 
     /// Reads `area` of resource `id` (a 2D image `width` texels wide, 4 bytes each) into the
-    /// same place of `pixels`.
-    pub fn read(&self, id: u32, width: u32, mut area: Box3, pixels: Arc<Mutex<Vec<u8>>>) -> bool {
-        self.call(move |renderer| {
+    /// same place of `pixels`, after the work posted before; `order` then puts each pixel's
+    /// bytes in BGRA order (see `gpu::byte_order`). Does not wait.
+    pub fn read(&self, id: u32, width: u32, mut area: Box3, pixels: Arc<Mutex<Vec<u8>>>, order: Option<[usize; 4]>) {
+        self.post(move |renderer| {
             let mut pixels = lock(&pixels);
-            let stride = width * 4;
-            let offset = u64::from(area.y) * u64::from(stride) + u64::from(area.x) * 4;
+            let stride = width as usize * 4;
+            let offset = area.y as usize * stride + area.x as usize * 4;
             let mut iov = IoVec { base: pixels.as_mut_ptr().cast(), len: pixels.len() };
+            let started = crate::stats::start();
             // SAFETY: the library checks the area against the iovec's length; the buffer is
             // locked for the call.
-            let status = unsafe { (renderer.api.transfer_read_iov)(id, 0, 0, stride, 0, &mut area, offset, &mut iov, 1) };
-            status == 0
-        })
-        .unwrap_or(false)
+            let status = unsafe {
+                (renderer.api.transfer_read_iov)(id, 0, 0, stride as u32, 0, &mut area, offset as u64, &mut iov, 1)
+            };
+            crate::stats::finish(crate::stats::Key::Cost("gpu readback"), started);
+            let Some(order) = order.filter(|_| status == 0) else {
+                return;
+            };
+            for line in area.y as usize..(area.y + area.height) as usize {
+                let start = line * stride + area.x as usize * 4;
+                for pixel in pixels[start..start + area.width as usize * 4].as_chunks_mut::<4>().0 {
+                    *pixel = order.map(|index| pixel[index]);
+                }
+            }
+        });
+    }
+
+    /// Runs `work` on the renderer thread after what was posted before.
+    pub fn then(&self, work: impl FnOnce() + Send + 'static) {
+        self.post(move |_| work());
     }
 
     /// Resource `id`'s image as a pointer: width, height and BGRA pixels.

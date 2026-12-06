@@ -12,6 +12,7 @@ use windows_sys::core::HRESULT;
 use crate::bus::Bus;
 use crate::error::{Error, Result, check};
 use crate::memory::GuestMemory;
+use crate::stats;
 use crate::whp::Vcpu;
 
 const S_OK: HRESULT = 0;
@@ -26,7 +27,10 @@ pub struct Context<'a, 'b> {
 }
 
 fn lock<'a, 'b>(bus: &'a Mutex<&'b mut Bus>) -> MutexGuard<'a, &'b mut Bus> {
-    bus.lock().unwrap_or_else(|poison| poison.into_inner())
+    let started = stats::start();
+    let guard = bus.lock().unwrap_or_else(|poison| poison.into_inner());
+    stats::finish(stats::Key::Cost("bus lock wait"), started);
+    guard
 }
 
 pub struct Emulator {

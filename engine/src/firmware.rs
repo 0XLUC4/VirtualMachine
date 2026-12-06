@@ -40,6 +40,7 @@ mod embedded {
     const FILES: &[(&str, &[u8])] = files![
         "bios-256k.bin",
         "vgabios-bochs-display.bin",
+        "vgabios-stdvga.bin",
         "edk2-x86_64-code.fd",
         "edk2-i386-vars.fd",
         "libvirglrenderer-1.dll",
@@ -104,6 +105,8 @@ pub fn read(name: &str) -> io::Result<Vec<u8>> {
 pub const BIOS: &str = "bios-256k.bin";
 /// SeaVGABIOS for the bochs-display card.
 pub const VIDEO_BIOS: &str = "vgabios-bochs-display.bin";
+/// SeaVGABIOS for the standard VGA card: legacy VGA modes and VBE.
+pub const VGA_BIOS: &str = "vgabios-stdvga.bin";
 /// OVMF's code, for UEFI machines.
 pub const UEFI_CODE: &str = "edk2-x86_64-code.fd";
 /// The empty UEFI variable store each UEFI machine starts from.

@@ -18,6 +18,11 @@ WHPX maps a process's memory into one partition only: each machine runs in its o
 - Debug console (0x402), CMOS and clock (0x70), port 0x92, PCI configuration (0xCF8) with the
   i440FX host bridge and PIIX3.
 - SeaBIOS runs its whole POST and reaches "Press ESC for boot menu".
+- `VIRTUALMACHINE_STATS=1` prints, every 5 s on stderr, exits per second by reason, port and
+  device page with their handling time, and timed costs (bus lock waits, GPU commands,
+  readbacks, fence waits): see `stats.rs`. The `bench` example measures a live Ubuntu
+  desktop at 1920x1080 (boot time, disc, qcow2 and NAT throughput, overview and terminal
+  frame rates). On an idle desktop the machine takes 1000-3000 exits a second.
 
 ## 2. Time and interrupts (done)
 
@@ -96,21 +101,36 @@ Done:
   WGL contexts on a hidden window, every call on one renderer thread. Capsets, contexts,
   3D resources, transfers, command streams; fenced requests are answered once the host GPU
   passes their fence. A shown 3D resource is read back at each page flip into host memory,
-  so the window's path is the 2D one. `virtualmachine --machine --3d`, Settings > Display > Enable
+  on the renderer thread after the frame's work (the processor does not wait), and the
+  window sees the new picture once it is there: the window's path is the 2D one. `virtualmachine --machine --3d`, Settings > Display > Enable
   3D acceleration; 2D when the library is missing or fails to start.
 - Tested on the Ubuntu 26.04 live desktop (`virgl` example): the guest's GL renderer is
   "virgl (NVIDIA GeForce RTX 5080)" instead of llvmpipe; GNOME's overview animates at 50-60
   frames a second (2 to 6 frames for the whole animation in 2D); a scrolling terminal stays
-  at about 25 either way.
+  at about 25 either way. At 1920x1080 (`bench` example) the overview went from 14-36 to
+  48-61 frames a second once the readback left the processor's thread.
+- Standard VGA (`devices/vga.rs`, QEMU's `-vga std`: 1234:1111, VGA class, SeaVGABIOS's
+  `vgabios-stdvga.bin`): VGA ports 0x3B0-0x3DF (sequencer, graphics controller with its
+  read and write modes, latches, attribute controller, DAC, CRTC), the 0xA0000 window
+  (planar, odd/even text, chain-4), VBE through ports 0x1CE/0x1CF and BAR 2, bochs-display's
+  framebuffer and EDID. Planes are interleaved in video memory as in QEMU, so chain-4 and
+  VBE banked windows are mapped as memory (no exits); planar and text accesses exit. The
+  window draws text (9-dot font from plane 2, cursor, blink), 16-colour planar, CGA,
+  256-colour and VBE 8/15/16/24/32-bit modes. TempleOS boots to its desktop in mode 12h at
+  its 30 frames a second and installs to an IDE disk; Ubuntu runs through VBE and
+  bochs-drm. "Legacy" machines (Settings > General) get it with IDE.
 
 Left:
 - Physical scan codes from the host, for guests with a non-US layout.
-- bochs-display: 8, 16 and 24-bit modes; it is still compared whole at 60 Hz (cheap: about
-  0.2 ms a frame).
+- bochs-display: it is still compared whole at 60 Hz (cheap: about 0.2 ms a frame).
+- Standard VGA: no 4-bit VBE modes, split screen (line compare), horizontal panning or
+  Hercules graphics; a planar frame costs one exit per byte written (TempleOS keeps up).
 - virtio-gpu: the pointer image is not scaled with the picture; a Windows driver (viogpudo)
   is untried; no blob resources.
-- virgl: the scanout is read back with a synchronous glReadPixels (about 1.5 ms a 1024x768
-  flip; shared textures or a PBO would avoid it); no context_init (per-context fences),
+- virgl: the scanout is read back with glReadPixels on the renderer thread (about 3.5 ms a
+  1920x1080 flip, mostly waiting for the host GPU to finish the frame: a pixel buffer
+  object read in the same job measured no faster; sharing the texture with the window
+  would avoid the copy); no context_init (per-context fences),
   no Venus (Vulkan); the GStreamer plugin scanner's video probe makes virglrenderer log
   errors.
 
@@ -136,7 +156,9 @@ Done:
 - AHCI (ICH9, 8086:2922, slot 4, ABAR in BAR 5, INTx): six ports, SATA disks and an ATAPI
   DVD drive sharing IDE's ATA/ATAPI code (`ata.rs`); a command runs whole on its PxCI
   write. SeaBIOS boots a disk and a CD from it (AHCI boot order paths); Ubuntu's live ISO
-  boots from the AHCI DVD and sees the qcow2 disk (UDMA/133). VirtualMachine machines use it.
+  boots from the AHCI DVD and sees the qcow2 disk (UDMA/133). VirtualMachine machines use it
+  by default; Settings > Storage > Controller picks IDE for systems without an AHCI driver
+  (`--storage ide`). READ NATIVE MAX ADDRESS EXT, which TempleOS sizes disks with.
 
 Left:
 - AHCI: NCQ, MSI; checked with OVMF and Windows' storahci.
@@ -165,7 +187,9 @@ Not done, on purpose:
 - Intel e1000 (82540EM): EEPROM, PHY, descriptor rings, checksum and TCP segmentation
   offload.
 - User-mode NAT as VirtualBox's (10.0.2.0/24): DHCP, DNS, ICMP to the gateway, UDP and TCP
-  through host sockets.
+  through host sockets. TCP scales windows when the guest offers to (up to 128 segments in
+  flight, what the card's queue and ring hold): a download from the host runs at about
+  225 MB/s (`bench` example), 150 without.
 - COM1 (16550) for serial consoles.
 
 ## 8. Windows 11

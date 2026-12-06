@@ -4,9 +4,11 @@
 //! plain framebuffer.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::devices::pci::{Bar, Function, PciDevice};
+use crate::devices::vga;
 use crate::error::Result;
 use crate::memory::HostPages;
 
@@ -20,15 +22,18 @@ const INDEX_ID: usize = 0;
 const INDEX_XRES: usize = 1;
 const INDEX_YRES: usize = 2;
 const INDEX_BPP: usize = 3;
-const INDEX_ENABLE: usize = 4;
+pub(crate) const INDEX_ENABLE: usize = 4;
+pub(crate) const INDEX_BANK: usize = 5;
 const INDEX_VIRT_WIDTH: usize = 6;
 const INDEX_X_OFFSET: usize = 8;
 const INDEX_Y_OFFSET: usize = 9;
 const INDEX_VIDEO_MEMORY_64K: usize = 10;
 
+const ID0: u16 = 0xB0C0;
 const ID5: u16 = 0xB0C5;
-const ENABLED: u16 = 0x01;
+pub(crate) const ENABLED: u16 = 0x01;
 const GET_CAPS: u16 = 0x02;
+const DAC_8_BIT: u16 = 0x20;
 const NO_CLEAR: u16 = 0x80;
 const MAX_WIDTH: u16 = 2560;
 const MAX_HEIGHT: u16 = 1600;
@@ -59,6 +64,9 @@ pub struct Mode {
 pub struct Screen {
     memory: Arc<VideoMemory>,
     registers: Arc<Mutex<[u16; 11]>>,
+    /// The legacy VGA registers, on a standard VGA card: they describe the picture while
+    /// VBE is off, and hold the palette of 8-bit modes.
+    vga: Option<Arc<Mutex<vga::Registers>>>,
 }
 
 impl Screen {
@@ -87,12 +95,32 @@ impl Screen {
         mode(&registers)
     }
 
+    pub(crate) fn with_vga(mut self, vga: Arc<Mutex<vga::Registers>>) -> Self {
+        self.vga = Some(vga);
+        self
+    }
+
+    pub(crate) fn video_memory(&self) -> *mut u8 {
+        self.memory.0.as_ptr()
+    }
+
+    pub(crate) fn dispi(&self) -> [u16; 11] {
+        *self.registers.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn vga_registers(&self) -> Option<vga::Registers> {
+        let vga = self.vga.as_ref()?;
+        Some(vga.lock().unwrap_or_else(|poison| poison.into_inner()).clone())
+    }
+
     /// Copies the visible picture as BGRA bytes, `width * height * 4`, into `out`.
     /// Returns the mode copied, or none while the card is off or in a depth not shown yet.
     pub fn copy_frame(&self, out: &mut Vec<u8>) -> Option<Mode> {
-        let mode = self.mode()?;
+        let Some(mode) = self.mode() else {
+            return self.copy_vga_frame(out);
+        };
         if mode.bits_per_pixel != 32 {
-            return None;
+            return self.convert_frame(mode, out);
         }
         let row = mode.width as usize * 4;
         let end = mode.offset as usize + mode.stride as usize * (mode.height as usize - 1) + row;
@@ -120,6 +148,67 @@ impl Screen {
         Some(mode)
     }
 }
+
+impl Screen {
+    /// The legacy VGA picture (text, planar and 256-colour modes), on a standard VGA card.
+    fn copy_vga_frame(&self, out: &mut Vec<u8>) -> Option<Mode> {
+        let registers = self.vga_registers()?;
+        let mut planes = vec![0u8; vga::PLANES_SIZE];
+        // SAFETY: the planes are the start of video memory; the copy may race guest writes,
+        // which only tears the picture.
+        unsafe { std::ptr::copy_nonoverlapping(self.memory.0.as_ptr(), planes.as_mut_ptr(), planes.len()) };
+        let blink = (BLINK_START.get_or_init(Instant::now).elapsed().as_millis() / 266).is_multiple_of(2);
+        let (width, height) = registers.render(&planes, blink, out)?;
+        Some(Mode { width, height, stride: width * 4, bits_per_pixel: 32, offset: 0 })
+    }
+
+    /// A VBE mode of 8, 15, 16 or 24 bits per pixel as 32-bit BGRA; 8-bit ones need the
+    /// VGA palette.
+    fn convert_frame(&self, mode: Mode, out: &mut Vec<u8>) -> Option<Mode> {
+        let bytes = mode.bits_per_pixel.div_ceil(8) as usize;
+        let (width, height) = (mode.width as usize, mode.height as usize);
+        let end = mode.offset as usize + mode.stride as usize * (height - 1) + width * bytes;
+        if end > VIDEO_MEMORY {
+            return None;
+        }
+        let palette: Vec<[u8; 4]> = match mode.bits_per_pixel {
+            8 => {
+                let registers = self.vga_registers()?;
+                let wide = self.dispi()[INDEX_ENABLE] & DAC_8_BIT != 0;
+                (0..=255).map(|index| registers.dac_colour(index, wide)).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut line = vec![0u8; width * bytes];
+        out.clear();
+        out.reserve(width * height * 4);
+        for y in 0..height {
+            // SAFETY: inside video memory, checked above; the copy may race guest writes.
+            unsafe {
+                let source = self.memory.0.as_ptr().add(mode.offset as usize + y * mode.stride as usize);
+                std::ptr::copy_nonoverlapping(source, line.as_mut_ptr(), line.len());
+            }
+            for pixel in line.chunks_exact(bytes) {
+                let scale = |value: u16, bits: u32| (u32::from(value) * 255 / ((1 << bits) - 1)) as u8;
+                out.extend(match mode.bits_per_pixel {
+                    8 => palette[usize::from(pixel[0])],
+                    15 | 16 => {
+                        let value = u16::from_le_bytes([pixel[0], pixel[1]]);
+                        let green_bits = if mode.bits_per_pixel == 16 { 6 } else { 5 };
+                        let green = value >> 5 & ((1 << green_bits) - 1);
+                        let red = value >> (5 + green_bits) & 0x1F;
+                        [scale(value & 0x1F, 5), scale(green, green_bits), scale(red, 5), 0xFF]
+                    }
+                    _ => [pixel[0], pixel[1], pixel[2], 0xFF],
+                });
+            }
+        }
+        Some(Mode { width: mode.width, height: mode.height, stride: mode.width * 4, bits_per_pixel: 32, offset: 0 })
+    }
+}
+
+/// When text blinking started counting: the cursor and blinking characters flip every 266 ms.
+static BLINK_START: OnceLock<Instant> = OnceLock::new();
 
 fn mode(registers: &[u16; 11]) -> Option<Mode> {
     if registers[INDEX_ENABLE] & ENABLED == 0 {
@@ -261,6 +350,7 @@ impl BochsDisplay {
         let screen = Screen {
             memory,
             registers: Arc::new(Mutex::new(registers)),
+            vga: None,
         };
         let device = BochsDisplay {
             screen: screen.clone(),
@@ -291,7 +381,7 @@ impl BochsDisplay {
         }
     }
 
-    fn register(&self, index: usize) -> u16 {
+    pub(crate) fn register(&self, index: usize) -> u16 {
         let registers = self
             .screen
             .registers
@@ -306,13 +396,15 @@ impl BochsDisplay {
         }
     }
 
-    fn set_register(&mut self, index: usize, value: u16) {
+    pub(crate) fn set_register(&mut self, index: usize, value: u16) {
         let mut registers = self
             .screen
             .registers
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         match index {
+            // Video BIOSes write an interface version and read it back to find the card.
+            INDEX_ID if (ID0..=ID5).contains(&value) => registers[index] = value,
             INDEX_ID | INDEX_VIDEO_MEMORY_64K => {}
             INDEX_ENABLE => {
                 if value & ENABLED != 0 {

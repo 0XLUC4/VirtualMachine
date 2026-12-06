@@ -90,7 +90,8 @@ pub const TCP_RST: u8 = 0x04;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_ACK: u8 = 0x10;
 
-/// A TCP segment in an IPv4 packet. SYNs carry a maximum segment size of `mss`.
+/// A TCP segment in an IPv4 packet. SYNs carry `syn`: a maximum segment size and, when
+/// windows are scaled, the sender's window scale.
 #[allow(clippy::too_many_arguments)]
 pub fn tcp(
     source: (Ipv4Addr, u16),
@@ -99,12 +100,16 @@ pub fn tcp(
     acknowledgment: u32,
     flags: u8,
     window: u16,
-    mss: Option<u16>,
+    syn: Option<(u16, Option<u8>)>,
     payload: &[u8],
 ) -> Vec<u8> {
-    let options: Vec<u8> = mss.map_or_else(Vec::new, |mss| {
-        let bytes = mss.to_be_bytes();
-        vec![2, 4, bytes[0], bytes[1]]
+    let options: Vec<u8> = syn.map_or_else(Vec::new, |(mss, scale)| {
+        let [high, low] = mss.to_be_bytes();
+        let mut options = vec![2, 4, high, low];
+        if let Some(scale) = scale {
+            options.extend([1, 3, 3, scale]); // No-op, then the window scale.
+        }
+        options
     });
     let header = 20 + options.len();
     let mut segment = Vec::with_capacity(header + payload.len());
@@ -123,9 +128,41 @@ pub fn tcp(
     ipv4(source.0, destination.0, PROTOCOL_TCP, &segment)
 }
 
+/// The window scale a SYN's options (the bytes after the fixed header) offer, if any.
+pub fn window_scale(options: &[u8]) -> Option<u8> {
+    let mut at = 0;
+    while let Some(&kind) = options.get(at) {
+        match kind {
+            0 => return None,
+            1 => at += 1,
+            _ => {
+                let length = usize::from(*options.get(at + 1)?);
+                if kind == 3 && length == 3 {
+                    // Shifts above 14 are taken as 14 (RFC 7323).
+                    return options.get(at + 2).map(|&shift| shift.min(14));
+                }
+                at += length.max(2);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_window_scale_among_options() {
+        // MSS, SACK permitted, timestamps, no-op, window scale 7: what Linux sends.
+        let options = [2, 4, 5, 180, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 3, 7];
+        assert_eq!(window_scale(&options), Some(7));
+        assert_eq!(window_scale(&[2, 4, 5, 180]), None);
+        assert_eq!(window_scale(&[2, 4, 5, 180, 0, 3, 3, 7]), None);
+        assert_eq!(window_scale(&[3, 3, 20]), Some(14));
+        let segment = tcp((Ipv4Addr::LOCALHOST, 1), (Ipv4Addr::LOCALHOST, 2), 0, 0, TCP_SYN, 0, Some((1460, Some(0))), &[]);
+        assert_eq!(window_scale(&segment[20 + 20..]), Some(0));
+    }
 
     #[test]
     fn checksums_verify_to_zero() {

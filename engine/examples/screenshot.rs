@@ -1,5 +1,5 @@
-//! Boots SeaBIOS with the bochs-display card, waits, then saves the screen as a BMP and
-//! prints the boot log.
+//! Boots SeaBIOS with the bochs-display card (or the standard VGA one), waits, then saves
+//! the screen as a BMP and prints the boot log.
 //!
 //! `cargo run -p virtualmachine-engine --example screenshot -- out.bmp [seconds] [disc.iso]`
 
@@ -26,6 +26,29 @@ fn bmp(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
     file
 }
 
+/// Types `text` (letters, digits, space, `=`, `,`, Enter) on a US keyboard, set 1 scan codes.
+fn type_text(keyboard: &devices::Input, text: &str) {
+    const LETTERS: &[u8; 26] = &[
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+    ];
+    for c in text.chars() {
+        let code: u8 = match c {
+            ' ' => 0x39,
+            '\n' => 0x1C,
+            '=' => 0x0D,
+            ',' => 0x33,
+            '0' => 0x0B,
+            '1'..='9' => c as u8 - b'1' + 0x02,
+            'a'..='z' | 'A'..='Z' => LETTERS[(c.to_ascii_lowercase() as u8 - b'a') as usize],
+            _ => continue,
+        };
+        let codes = if c.is_ascii_uppercase() { vec![0x2A, code, code | 0x80, 0xAA] } else { vec![code, code | 0x80] };
+        keyboard.keys(&codes);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let output = args.next().unwrap_or_else(|| "screen.bmp".into());
@@ -34,7 +57,16 @@ fn main() {
         .and_then(|text| text.parse().ok())
         .unwrap_or(1.0);
     let disc = args.next();
-    let (bios, video_bios) = match (firmware::read(firmware::BIOS), firmware::read(firmware::VIDEO_BIOS)) {
+    // VIRTUALMACHINE_GRAPHICS=vga: the standard VGA card and its BIOS.
+    let graphics = match std::env::var("VIRTUALMACHINE_GRAPHICS").as_deref() {
+        Ok("vga") => devices::Graphics::StandardVga,
+        _ => devices::Graphics::Bochs,
+    };
+    let video_bios_name = match graphics {
+        devices::Graphics::StandardVga => firmware::VGA_BIOS,
+        _ => firmware::VIDEO_BIOS,
+    };
+    let (bios, video_bios) = match (firmware::read(firmware::BIOS), firmware::read(video_bios_name)) {
         (Ok(bios), Ok(video)) => (bios, video),
         (Err(err), _) | (_, Err(err)) => return eprintln!("{err}"),
     };
@@ -64,6 +96,7 @@ fn main() {
             network: true,
             drives,
             storage,
+            graphics,
             ..Default::default()
         },
     )
@@ -85,28 +118,21 @@ fn main() {
                 tap(&[0xE0, 0x50, 0xE0, 0xD0]); // Down.
             }
             tap(&[0xE0, 0x4F, 0xE0, 0xCF]); // End.
-            for c in format!(" {words}").chars() {
-                let code: u8 = match c {
-                    ' ' => 0x39,
-                    '=' => 0x0D,
-                    ',' => 0x33,
-                    '0' => 0x0B,
-                    '1'..='9' => c as u8 - b'1' + 0x02,
-                    _ => {
-                        const LETTERS: &[u8; 26] = &[
-                            0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
-                            0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
-                        ];
-                        LETTERS[(c.to_ascii_lowercase() as u8 - b'a') as usize]
-                    }
-                };
-                if c.is_ascii_uppercase() {
-                    tap(&[0x2A, code, code | 0x80, 0xAA]);
-                } else {
-                    tap(&[code, code | 0x80]);
-                }
-            }
+            type_text(&keyboard, &format!(" {words}"));
             tap(&[0x1D, 0x2D, 0xAD, 0x9D]); // Ctrl+X boots.
+        });
+    }
+    // VIRTUALMACHINE_KEYS="SECONDS:TEXT;...": types each text at its time (`\n` is Enter).
+    if let Ok(script) = std::env::var("VIRTUALMACHINE_KEYS") {
+        let keyboard = pc.keyboard.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            for step in script.split(';') {
+                let Some((at, text)) = step.split_once(':') else { continue };
+                let at = Duration::from_secs_f64(at.parse().unwrap_or(0.0));
+                std::thread::sleep(at.saturating_sub(started.elapsed()));
+                type_text(&keyboard, &text.replace("\\n", "\n"));
+            }
         });
     }
     let canceller = vm.canceller();
