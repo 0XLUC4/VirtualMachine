@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VirtualMachine
+Comment=Virtual machines in a native window
+Exec=virtualmachine
+Icon=virtualmachine
+Categories=System;Emulator;
+Terminal=false

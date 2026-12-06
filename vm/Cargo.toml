@@ -1,0 +1,33 @@
+[package]
+name = "virtualmachine-vm"
+description = "The window of one VirtualMachine machine: its screen and keyboard, on VirtualMachine's own engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The host's sound output (WASAPI on Windows).
+cpal = "0.18"
+virtualmachine-engine = { path = "../engine" }
+gpui-kit = "0.9.1"
+# The image type GPUI renders; same version as GPUI's. PNG for screenshots.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# GPUI's window handle, to put the guest's pointer on the machine window.
+raw-window-handle = "0.6"
+# Wakes the window when the guest shows a new picture.
+async-channel = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

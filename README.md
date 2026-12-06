@@ -1,0 +1,56 @@
+# VirtualMachine
+
+Virtual machines in a native Rust window (GPUI), on Custom Motor: the app's own engine
+(`engine/`), a virtual machine monitor on the Windows Hypervisor Platform with its own devices.
+
+Releases for Windows, Linux and macOS are built by `.github/workflows/release.yml` (push a
+`v*` tag, or run the workflow by hand). Machines run on Windows only for now: the Linux and
+macOS builds are the manager (create, set up, snapshot machines), and Start says so.
+
+## Requirements
+
+- Windows 11 with "Windows Hypervisor Platform" enabled in Windows features.
+- Nothing else: the firmware and libraries machines need ship in `firmware/` (see
+  `firmware/README.md`), next to `VirtualMachine.exe` in releases.
+
+## Run
+
+```sh
+cargo run --release
+cargo test
+```
+
+## Custom Motor
+
+Each machine runs in its own window, as VirtualBoxVM: the same program started as
+`virtualmachine --machine`, one process per machine (see `engine/ROADMAP.md`):
+
+```sh
+cargo run -- --machine --name Test --memory 4096 --cpus 4 --disk disk.qcow2 --cdrom ubuntu.iso
+cargo run -p virtualmachine-engine --example screenshot -- screen.bmp
+```
+
+It runs several processors, a USB tablet (no mouse capture needed), AHCI SATA disks on
+qcow2 images, an Intel PRO/1000 card behind a built-in NAT, Intel HD Audio, VirtIO-GPU (3D
+through virglrenderer) or a Bochs display, and RAM above 4 GB. Machines set to UEFI boot
+OVMF (`--uefi --vars vars.fd`) with an HPET and a TPM 2.0; Windows Setup is still to be tried
+there.
+
+The window has VirtualBox's menus and host key (Right Ctrl): pause, reset, ACPI shutdown,
+screenshots, full screen, scaling, resolution, disc changes, mouse capture. SeaBIOS, its
+video BIOS, OVMF and virglrenderer come from `firmware/` (`VIRTUALMACHINE_FIRMWARE` to point
+elsewhere).
+
+## How it works
+
+- Each machine is a folder in `~/VirtualMachine VMs`: `machine.json`, `disk.qcow2`, `vars.fd`
+  (UEFI variables, a raw copy of OVMF's template made at the first start; `vars.qcow2` from
+  earlier versions keeps working), `machine.log`, and `run.json` while running.
+- Machines run detached: they keep running when VirtualMachine closes and are found again at
+  the next start through their process.
+- A thread polls each running machine once a second (CPU, memory); a machine runs while its
+  process lives. Pause, reset and shutdown are in the machine's window; the manager starts
+  and powers off.
+- Disks are made, grown and snapshotted by the engine's qcow2 code (`engine/src/qcow2.rs`),
+  without qemu-img. Snapshots are internal qcow2 snapshots of the disk, taken, restored and
+  deleted while the machine is off.
