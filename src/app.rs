@@ -19,6 +19,8 @@ use crate::vm::{self, Graphics, Machine, Snapshot};
 
 const TITLE_BAR_HEIGHT: f32 = 40.0;
 const SIDEBAR_WIDTH: f32 = 290.0;
+/// Narrowest a column of machine details gets before the columns stack.
+const DETAILS_COLUMN: f32 = 300.0;
 const PANEL_WIDTH: f32 = 310.0;
 /// Width of a window button, as Windows draws them.
 const CONTROL_WIDTH: f32 = 46.0;
@@ -648,15 +650,18 @@ impl VirtualMachine {
             true => format!("{}, 3D", graphics.label()),
             false => graphics.label().to_owned(),
         };
+        // Columns wrap below each other when the window is narrow, instead of running under
+        // the side panel.
         let left = v_flex()
             .flex_1()
+            .min_w(px(DETAILS_COLUMN))
             .gap_4()
             .child(card("app/cpu.svg", "System", &p, [
                 ("Operating system", config.os.label().to_owned()),
                 ("Memory", memory_mb(config.memory_mb)),
                 ("Processors", config.cpus.to_string()),
                 ("Firmware", if config.uefi { "UEFI" } else { "BIOS" }.to_owned()),
-                ("Engine", "Custom Motor".to_owned()),
+                ("Engine", "EngineVM".to_owned()),
                 ("Acceleration", "Windows Hypervisor Platform".to_owned()),
             ]))
             .child(card("app/monitor.svg", "Display", &p, [
@@ -666,6 +671,7 @@ impl VirtualMachine {
             ]));
         let right = v_flex()
             .flex_1()
+            .min_w(px(DETAILS_COLUMN))
             .gap_4()
             .child(card("app/hard-drive.svg", "Storage", &p, [
                 ("Disk", format!("{} GB SATA (AHCI)", config.disk_gb)),
@@ -691,7 +697,7 @@ impl VirtualMachine {
                     .p_5()
                     .gap_4()
                     .when_some(live, |this, live| this.child(usage(&live, config.memory_mb, &p)))
-                    .child(h_flex().items_start().gap_4().child(left).child(right)),
+                    .child(h_flex().flex_wrap().items_start().gap_4().child(left).child(right)),
             )
     }
 
@@ -828,9 +834,9 @@ impl VirtualMachine {
         let p = Palette::of(cx);
         let used: u64 = self.live.values().map(|live| live.memory).sum();
         let engine = if cfg!(windows) {
-            "Custom Motor · Windows Hypervisor Platform"
+            "EngineVM · Windows Hypervisor Platform"
         } else {
-            "Custom Motor runs machines on Windows only"
+            "EngineVM runs machines on Windows only"
         };
         h_flex()
             .flex_shrink_0()

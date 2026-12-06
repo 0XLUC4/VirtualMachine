@@ -1,4 +1,4 @@
-//! Machines on disk, and the Custom Motor process that runs each one.
+//! Machines on disk, and the EngineVM process that runs each one.
 //!
 //! Each machine is a folder under `~/VirtualMachine VMs`: `machine.json` (its settings),
 //! `disk.qcow2`, `vars.fd` (UEFI variables; `vars.qcow2` from earlier versions), `machine.log`,
@@ -372,7 +372,7 @@ impl Machine {
     pub fn start(&self) -> io::Result<RunInfo> {
         if !cfg!(windows) {
             return Err(io::Error::other(
-                "machines run on Windows only for now (Custom Motor needs the Windows Hypervisor Platform)",
+                "machines run on Windows only for now (EngineVM needs the Windows Hypervisor Platform)",
             ));
         }
         let mut command = Command::new(std::env::current_exe()?);

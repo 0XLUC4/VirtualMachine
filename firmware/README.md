@@ -1,6 +1,6 @@
 # Firmware and libraries
 
-What Custom Motor (`engine/`) loads at run time, unmodified, as separate files. The app
+What EngineVM (`engine/`) loads at run time, unmodified, as separate files. The app
 looks for them in `VIRTUALMACHINE_FIRMWARE`, then in `firmware/` next to `VirtualMachine.exe`,
 then in this folder (development runs). Release packages ship this folder next to the program.
 

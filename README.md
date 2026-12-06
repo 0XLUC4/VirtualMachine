@@ -1,6 +1,6 @@
 # VirtualMachine
 
-Virtual machines in a native Rust window (GPUI), on Custom Motor: the app's own engine
+Virtual machines in a native Rust window (GPUI), on EngineVM: the app's own engine
 (`engine/`), a virtual machine monitor on the Windows Hypervisor Platform with its own devices.
 
 Releases for Windows, Linux and macOS are built by `.github/workflows/release.yml` (push a
@@ -10,8 +10,10 @@ macOS builds are the manager (create, set up, snapshot machines), and Start says
 ## Requirements
 
 - Windows 11 with "Windows Hypervisor Platform" enabled in Windows features.
-- Nothing else: the firmware and libraries machines need ship in `firmware/` (see
-  `firmware/README.md`), next to `VirtualMachine.exe` in releases.
+- Nothing else: the firmware and libraries machines need (`firmware/`, see
+  `firmware/README.md`) are built into `VirtualMachine.exe`, which unpacks them to
+  `%LOCALAPPDATA%\VirtualMachine\firmware` on first use. Releases are one file per system:
+  `.exe` (Windows), `.AppImage` (Linux), `.dmg` (macOS).
 
 ## Run
 
@@ -20,7 +22,7 @@ cargo run --release
 cargo test
 ```
 
-## Custom Motor
+## EngineVM
 
 Each machine runs in its own window, as VirtualBoxVM: the same program started as
 `virtualmachine --machine`, one process per machine (see `engine/ROADMAP.md`):

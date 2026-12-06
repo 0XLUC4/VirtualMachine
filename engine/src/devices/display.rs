@@ -3,6 +3,7 @@
 //! its video BIOS draws text into the framebuffer itself, and modern systems drive it as a
 //! plain framebuffer.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::devices::pci::{Bar, Function, PciDevice};
@@ -182,7 +183,7 @@ pub fn edid(width: u32, height: u32) -> [u8; 128] {
     edid[72..77].copy_from_slice(&[0, 0, 0, 0xFC, 0]);
     edid[77..90].copy_from_slice(b"VirtualMach\n ");
     // Range limits: 50-75 Hz vertical, 30-160 kHz horizontal, 330 MHz.
-    edid[90..108].copy_from_slice(&[0, 0, 0, 0xFD, 0, 50, 75, 30, 160, 33, 0, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20]);
+    edid[90..108].copy_from_slice(&[0, 0, 0, 0xFD, 0, 24, 255, 30, 255, 255, 0, 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20]);
     edid[108..126].copy_from_slice(&[0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     let sum = edid[..127].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
     edid[127] = 0u8.wrapping_sub(sum);
@@ -190,10 +191,25 @@ pub fn edid(width: u32, height: u32) -> [u8; 128] {
 }
 
 /// A detailed timing descriptor at 60 Hz with reduced blanking.
+/// The refresh rate the guest's monitor offers: the host monitor's, so a 240 Hz screen gets
+/// 240 Hz guests. 60 until the window says otherwise.
+static REFRESH_HZ: AtomicU32 = AtomicU32::new(60);
+
+/// Sets the refresh rate the monitor's EDID announces, for machines built afterwards.
+pub fn set_refresh_rate(hz: u32) {
+    REFRESH_HZ.store(hz.clamp(30, 500), Ordering::Relaxed);
+}
+
+/// The EDID's pixel clock field: 16 bits of 10 kHz.
+const MAX_PIXEL_CLOCK: u64 = 655_350_000;
+
 fn detailed_timing(width: u32, height: u32) -> [u8; 18] {
     let (h_blank, h_offset, h_pulse) = (160u32, 48u32, 32u32);
     let (v_blank, v_offset, v_pulse) = (35u32, 3u32, 5u32);
-    let clock = (width + h_blank) * (height + v_blank) * 60 / 10_000; // In 10 kHz.
+    let pixels = u64::from(width + h_blank) * u64::from(height + v_blank);
+    // Large modes at high rates exceed what the field holds: the fastest that fits.
+    let hz = u64::from(REFRESH_HZ.load(Ordering::Relaxed)).min(MAX_PIXEL_CLOCK / pixels).max(1);
+    let clock = (pixels * hz / 10_000) as u32; // In 10 kHz.
     let (width_mm, height_mm) = (530u32, 300u32);
     [
         clock as u8,

@@ -210,6 +210,27 @@ mod imp {
         // SAFETY: plain call; the high bit is "down now".
         (unsafe { GetAsyncKeyState(i32::from(VK_RCONTROL)) } as u16) & 0x8000 != 0
     }
+
+    /// The main monitor's refresh rate in Hz.
+    pub fn refresh_rate() -> Option<u32> {
+        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+        let mut mode = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: a DEVMODEW with its size set; null means the main display.
+        let found = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+        (found != 0 && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+    }
+
+    /// Text lines Windows scrolls per wheel notch (3 unless the user changed it).
+    pub fn wheel_lines() -> f32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWHEELSCROLLLINES, SystemParametersInfoW};
+        let mut lines: u32 = 3;
+        // SAFETY: the out-parameter is a u32, as this setting expects.
+        let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+        if ok != 0 && (1..=100).contains(&lines) { lines as f32 } else { 3.0 }
+    }
 }
 
 #[cfg(not(windows))]
@@ -233,6 +254,14 @@ mod imp {
     pub fn right_control_down() -> bool {
         false
     }
+
+    pub fn refresh_rate() -> Option<u32> {
+        None
+    }
+
+    pub fn wheel_lines() -> f32 {
+        3.0
+    }
 }
 
-pub use imp::{HostCursor, right_control_down};
+pub use imp::{HostCursor, refresh_rate, right_control_down, wheel_lines};

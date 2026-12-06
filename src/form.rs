@@ -455,7 +455,7 @@ impl VmForm {
                     "The app's own hypervisor, on the Windows Hypervisor Platform: each machine runs in its own window. Windows only."
                         .to_owned(),
                 ),
-                div().text_sm().text_color(p.text_dim).child("Custom Motor"),
+                div().text_sm().text_color(p.text_dim).child("EngineVM"),
                 p,
             ))
             .child(Self::field(

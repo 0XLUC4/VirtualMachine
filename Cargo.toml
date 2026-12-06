@@ -17,7 +17,7 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # Disk images and firmware lookup, on every system.
 virtualmachine-engine = { path = "engine" }
 
-# Machines run on Custom Motor, on the Windows Hypervisor Platform: Windows only.
+# Machines run on EngineVM, on the Windows Hypervisor Platform: Windows only.
 [target.'cfg(windows)'.dependencies]
 virtualmachine-vm = { path = "vm" }
 

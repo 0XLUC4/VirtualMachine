@@ -25,9 +25,17 @@ use host::{HostCursor, PointerImage};
 use keymap::{DELETE, LEFT_ALT, LEFT_CONTROL, LEFT_SHIFT, ScanCode};
 use machine::{Firmware, Setup, Shared};
 
-/// How often the bochs-display screen is compared: 60 frames a second. The virtio GPU wakes
-/// the window itself when the guest flushes a picture.
+/// How often the bochs-display screen is compared when the monitor's rate is unknown: 60
+/// frames a second. The virtio GPU wakes the window itself when the guest flushes a picture.
 const FRAME: Duration = Duration::from_millis(16);
+
+/// Pixels of a precise (touchpad) scroll that make one wheel notch.
+const WHEEL_PIXELS: f32 = 120.0;
+
+/// How often the screen is looked at: once per frame of the host monitor (240 Hz included).
+fn frame_interval() -> Duration {
+    host::refresh_rate().map_or(FRAME, |hz| Duration::from_secs_f64(1.0 / f64::from(hz)))
+}
 /// How often the status bar is redrawn when the picture does not change.
 const STATUS_PERIOD: Duration = Duration::from_millis(250);
 /// How long the window keeps a size before the guest display follows it: a drag of the
@@ -149,6 +157,9 @@ struct VmWindow {
     capture_center: Option<((i32, i32), Point<Pixels>)>,
     /// Fractions of guest pixels not sent yet: rounding each move alone drifts the pointer.
     remainder: (f32, f32),
+    /// Wheel notches not sent yet, and the host's lines per notch.
+    wheel: f32,
+    wheel_lines: f32,
     /// The right Control key is down, and whether it served a shortcut since.
     host_key: bool,
     host_key_used: bool,
@@ -175,9 +186,10 @@ impl VmWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let interval = frame_interval();
         let tick = cx.spawn_in(window, async move |this, cx| {
             loop {
-                cx.background_executor().timer(FRAME).await;
+                cx.background_executor().timer(interval).await;
                 if this
                     .update_in(cx, |view, window, cx| view.refresh(window, cx))
                     .is_err()
@@ -228,6 +240,8 @@ impl VmWindow {
             captured: false,
             capture_center: None,
             remainder: (0.0, 0.0),
+            wheel: 0.0,
+            wheel_lines: host::wheel_lines(),
             host_key: false,
             host_key_used: false,
             scale_to_fit: true,
@@ -1084,13 +1098,17 @@ impl Render for VmWindow {
                 this.pointer(event.position, 0, window);
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, _| {
-                let lines = match event.delta {
-                    ScrollDelta::Lines(lines) => lines.y,
-                    ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / 40.0,
+                // GPUI reports lines (3 per notch on Windows); the guest scrolls its own lines
+                // per click, so one notch must be one click. Fractions add up across events.
+                let notches = match event.delta {
+                    ScrollDelta::Lines(lines) => lines.y / this.wheel_lines,
+                    ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / WHEEL_PIXELS,
                 };
-                let clicks = lines.round().clamp(-8.0, 8.0) as i8;
-                if clicks != 0 {
-                    this.pointer(event.position, clicks, window);
+                this.wheel += notches;
+                let clicks = this.wheel.trunc().clamp(-8.0, 8.0);
+                this.wheel -= clicks;
+                if clicks != 0.0 {
+                    this.pointer(event.position, clicks as i8, window);
                 }
             }))
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1282,6 +1300,9 @@ fn fail(message: &str) -> ! {
 /// Runs one machine in its window until the window closes. `arguments` follow `--machine`.
 pub fn run(arguments: Vec<String>) {
     let arguments = parse_arguments(arguments).unwrap_or_else(|err| fail(&err));
+    if let Some(hz) = host::refresh_rate() {
+        virtualmachine_engine::devices::display::set_refresh_rate(hz);
+    }
     let firmware = Firmware::find(arguments.uefi).unwrap_or_else(|err| fail(&err));
     if !virtualmachine_engine::available() {
         fail("turn on \"Windows Hypervisor Platform\" in Windows features");
