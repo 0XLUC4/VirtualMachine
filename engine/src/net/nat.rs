@@ -3,10 +3,15 @@
 //! here; TCP and UDP to the outside go through the host's own sockets, so the guest reaches
 //! whatever the host reaches, needing no driver or privilege on the host. 10.0.2.2 is the
 //! host itself (127.0.0.1).
+//!
+//! Port forwarding rules, as VirtualBox's, open a host port and pass what arrives there to
+//! a port of the guest: TCP connections are opened towards the guest, UDP datagrams relayed.
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{
+    Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
+};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,14 +32,36 @@ const RETRANSMIT: Duration = Duration::from_millis(300);
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Starts the NAT on its thread. Frames from the guest go into the returned sender; frames
-/// for the guest come out through `deliver`.
-pub fn spawn(deliver: impl Fn(Vec<u8>) + Send + 'static) -> Sender<Vec<u8>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+}
+
+/// A host port whose traffic goes to a guest port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortForward {
+    pub protocol: Protocol,
+    /// The host address listened on: 127.0.0.1 for this host only, 0.0.0.0 for every network.
+    pub host: SocketAddrV4,
+    pub guest_port: u16,
+}
+
+/// Starts the NAT on its thread, with the guest's MAC address and its port forwarding
+/// rules. Frames from the guest go into the returned sender; frames for the guest come out
+/// through `deliver`. A rule whose host port is taken is reported on stderr and skipped.
+pub fn spawn(guest_mac: Mac, forwards: &[PortForward], deliver: impl Fn(Vec<u8>) + Send + 'static) -> Sender<Vec<u8>> {
     let (to_nat, from_guest) = mpsc::channel::<Vec<u8>>();
+    let mut nat = Nat::new(Box::new(deliver));
+    nat.guest_mac = guest_mac;
+    for forward in forwards {
+        if let Err(err) = nat.forward(*forward) {
+            eprintln!("virtualmachine: port forwarding from {} not set up: {err}", forward.host);
+        }
+    }
     std::thread::Builder::new()
         .name("virtualmachine-nat".into())
         .spawn(move || {
-            let mut nat = Nat::new(Box::new(deliver));
             loop {
                 match from_guest.recv_timeout(POLL) {
                     Ok(frame) => nat.input(&frame),
@@ -71,6 +98,14 @@ enum TcpState {
     Established(TcpStream),
 }
 
+/// A forwarded host port, listening.
+enum Listener {
+    Tcp(TcpListener, u16),
+    /// Datagrams from the guest's port go out through this socket, so replies come from the
+    /// port the host side sent to.
+    Udp(UdpSocket, u16),
+}
+
 struct TcpFlow {
     state: TcpState,
     /// The guest's side and the remote side as the guest sees it.
@@ -94,6 +129,8 @@ struct TcpFlow {
     guest_done: bool,
     shut: bool,
     last_progress: Instant,
+    /// A forwarded connection waiting for the guest's SYN-ACK: when our SYN went out first.
+    opening: Option<Instant>,
 }
 
 type TcpKey = (u16, Ipv4Addr, u16);
@@ -105,6 +142,7 @@ struct Nat {
     tcp: HashMap<TcpKey, TcpFlow>,
     dns_answers: Receiver<(u16, Vec<u8>)>,
     dns_sender: Sender<(u16, Vec<u8>)>,
+    listeners: Vec<Listener>,
 }
 
 impl Nat {
@@ -117,7 +155,26 @@ impl Nat {
             tcp: HashMap::new(),
             dns_answers,
             dns_sender,
+            listeners: Vec::new(),
         }
+    }
+
+    /// Opens the host side of a forwarding rule.
+    fn forward(&mut self, forward: PortForward) -> std::io::Result<()> {
+        let listener = match forward.protocol {
+            Protocol::Tcp => {
+                let listener = TcpListener::bind(forward.host)?;
+                listener.set_nonblocking(true)?;
+                Listener::Tcp(listener, forward.guest_port)
+            }
+            Protocol::Udp => {
+                let socket = UdpSocket::bind(forward.host)?;
+                socket.set_nonblocking(true)?;
+                Listener::Udp(socket, forward.guest_port)
+            }
+        };
+        self.listeners.push(listener);
+        Ok(())
     }
 
     fn send_ip(&self, packet: Vec<u8>) {
@@ -205,6 +262,14 @@ impl Nat {
 
     fn udp_out(&mut self, guest_port: u16, destination: Ipv4Addr, port: u16, data: &[u8]) {
         let remote = SocketAddrV4::new(host_address(destination), port);
+        let forwarded = self.listeners.iter().find_map(|listener| match listener {
+            Listener::Udp(socket, forwarded_port) if *forwarded_port == guest_port => Some(socket),
+            _ => None,
+        });
+        if let Some(socket) = forwarded {
+            let _ = socket.send_to(data, remote);
+            return;
+        }
         let flow = match self.udp.entry((guest_port, remote)) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -326,6 +391,21 @@ impl Nat {
         let mut reply_ack = false;
         let mut reset = false;
         if let Some(flow) = self.tcp.get_mut(&key) {
+            if flow.opening.is_some() {
+                // A forwarded connection: the guest accepts it with its SYN-ACK.
+                if flags & (packet::TCP_SYN | packet::TCP_ACK) == packet::TCP_SYN | packet::TCP_ACK
+                    && acknowledgment == flow.send_next
+                {
+                    flow.opening = None;
+                    flow.receive_next = sequence.wrapping_add(1);
+                    flow.guest_scale = packet::window_scale(segment.get(20..offset).unwrap_or(&[]));
+                    flow.guest_window = window;
+                    flow.send_unacked = acknowledgment;
+                    flow.last_progress = Instant::now();
+                    self.tcp_ack(&key);
+                }
+                return;
+            }
             if flags & packet::TCP_SYN != 0 {
                 // The guest repeats its SYN: our SYN-ACK went missing or is still coming.
                 if let TcpState::Established(_) = flow.state {
@@ -406,8 +486,54 @@ impl Nat {
                 guest_done: false,
                 shut: false,
                 last_progress: Instant::now(),
+                opening: None,
             },
         );
+    }
+
+    /// A connection to a forwarded host port: the NAT opens one to the guest, from the
+    /// client's address as the guest sees it.
+    fn tcp_accept(&mut self, stream: TcpStream, client: SocketAddrV4, guest_port: u16) {
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        let _ = stream.set_nodelay(true);
+        let remote = (guest_address(*client.ip()), client.port());
+        let start = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.subsec_nanos());
+        let flow = TcpFlow {
+            state: TcpState::Established(stream),
+            guest_port,
+            remote,
+            receive_next: 0,
+            send_unacked: start,
+            send_next: start.wrapping_add(1),
+            guest_window: 0,
+            guest_scale: None,
+            unacked: Vec::new(),
+            to_host: Vec::new(),
+            host_done: false,
+            fin_sent: false,
+            guest_done: false,
+            shut: false,
+            last_progress: Instant::now(),
+            opening: Some(Instant::now()),
+        };
+        self.send_ip(Self::syn(&flow));
+        self.tcp.insert((guest_port, remote.0, remote.1), flow);
+    }
+
+    /// The SYN opening a forwarded connection; it offers window scaling (ours is 0).
+    fn syn(flow: &TcpFlow) -> Vec<u8> {
+        packet::tcp(
+            flow.remote,
+            (GUEST, flow.guest_port),
+            flow.send_unacked,
+            0,
+            packet::TCP_SYN,
+            WINDOW,
+            Some((MSS as u16, Some(0))),
+            &[],
+        )
     }
 
     fn tcp_ack(&self, key: &TcpKey) {
@@ -432,8 +558,39 @@ impl Nat {
             let datagram = packet::udp((DNS, 53), (GUEST, guest_port), &reply);
             self.send_ip(datagram);
         }
+        self.poll_listeners();
         self.poll_udp();
         self.poll_tcp();
+    }
+
+    /// New connections and datagrams on forwarded host ports.
+    fn poll_listeners(&mut self) {
+        let mut accepted = Vec::new();
+        let mut datagrams = Vec::new();
+        let mut buffer = [0u8; 65536];
+        for listener in &self.listeners {
+            match listener {
+                Listener::Tcp(listener, guest_port) => {
+                    while let Ok((stream, SocketAddr::V4(client))) = listener.accept() {
+                        accepted.push((stream, client, *guest_port));
+                    }
+                }
+                Listener::Udp(socket, guest_port) => {
+                    while let Ok((length, from)) = socket.recv_from(&mut buffer) {
+                        if let SocketAddr::V4(from) = from {
+                            let source = (guest_address(*from.ip()), from.port());
+                            datagrams.push(packet::udp(source, (GUEST, *guest_port), &buffer[..length]));
+                        }
+                    }
+                }
+            }
+        }
+        for (stream, client, guest_port) in accepted {
+            self.tcp_accept(stream, client, guest_port);
+        }
+        for datagram in datagrams {
+            self.send_ip(datagram);
+        }
     }
 
     fn poll_udp(&mut self) {
@@ -491,6 +648,18 @@ impl Nat {
                     }
                     Err(mpsc::TryRecvError::Empty) => return true,
                 }
+            }
+            // A forwarded connection the guest has not accepted yet: SYN again, or give up
+            // (closing the host side) when nothing listens in the guest.
+            if let Some(since) = flow.opening {
+                if since.elapsed() > CONNECT_TIMEOUT {
+                    return false;
+                }
+                if flow.last_progress.elapsed() > RETRANSMIT {
+                    out.push(Self::syn(flow));
+                    flow.last_progress = Instant::now();
+                }
+                return true;
             }
             let TcpState::Established(stream) = &mut flow.state else { return true };
             // Guest to host.
@@ -733,5 +902,108 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "no data back: {received:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    /// The TCP segment of a frame for the guest: its source, flags, sequence, ack, payload.
+    fn segment(frame: &[u8]) -> ((Ipv4Addr, u16), u8, u32, u32, Vec<u8>) {
+        let segment = &frame[14 + 20..];
+        let offset = usize::from(segment[12] >> 4) * 4;
+        let source = (ip(frame, 14 + 12), be16(segment, 0));
+        (source, segment[13], be32(segment, 4), be32(segment, 8), segment[offset..].to_vec())
+    }
+
+    fn wait_for_frame(nat: &mut Nat, frames: &Arc<Mutex<VecDeque<Vec<u8>>>>, what: &str) -> Vec<u8> {
+        let start = Instant::now();
+        loop {
+            nat.poll();
+            if let Some(frame) = frames.lock().unwrap().pop_front() {
+                return frame;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn forwarded_port(nat: &Nat) -> u16 {
+        match &nat.listeners[0] {
+            Listener::Tcp(listener, _) => listener.local_addr().unwrap().port(),
+            Listener::Udp(socket, _) => socket.local_addr().unwrap().port(),
+        }
+    }
+
+    /// A host client reaches a server in the guest through a forwarded port: the NAT opens
+    /// the connection to the guest, then data goes both ways.
+    #[test]
+    fn tcp_port_forwarding_reaches_the_guest() {
+        let (mut nat, frames) = nat();
+        let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        nat.forward(PortForward { protocol: Protocol::Tcp, host, guest_port: 80 }).unwrap();
+        let port = forwarded_port(&nat);
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(b"ping").unwrap();
+            let mut answer = [0u8; 4];
+            stream.read_exact(&mut answer).unwrap();
+            answer
+        });
+        let syn = wait_for_frame(&mut nat, &frames, "SYN to the guest");
+        let (client_side, flags, isn, _, _) = segment(&syn);
+        assert_eq!(flags, packet::TCP_SYN);
+        assert_eq!(client_side.0, GATEWAY, "loopback clients come from the gateway");
+        assert_eq!(be16(&syn, 14 + 20 + 2), 80);
+        let guest = (GUEST, 80);
+        from_guest(
+            &mut nat,
+            packet::tcp(guest, client_side, 5000, isn.wrapping_add(1), packet::TCP_SYN | packet::TCP_ACK, 65535, Some((1460, None)), &[]),
+        );
+        let mut received = Vec::new();
+        let start = Instant::now();
+        while received != b"ping" {
+            nat.poll();
+            while let Some(frame) = frames.lock().unwrap().pop_front() {
+                received.extend(segment(&frame).4);
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "no data from the host: {received:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        from_guest(
+            &mut nat,
+            packet::tcp(guest, client_side, 5001, isn.wrapping_add(5), packet::TCP_ACK | packet::TCP_PSH, 65535, None, b"pong"),
+        );
+        let start = Instant::now();
+        while !client.is_finished() {
+            nat.poll();
+            assert!(start.elapsed() < Duration::from_secs(5), "the host client got no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(&client.join().unwrap(), b"pong");
+    }
+
+    /// Datagrams to a forwarded UDP port reach the guest; its replies come back from that port.
+    #[test]
+    fn udp_port_forwarding_relays_both_ways() {
+        let (mut nat, frames) = nat();
+        let host = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        nat.forward(PortForward { protocol: Protocol::Udp, host, guest_port: 5353 }).unwrap();
+        let port = forwarded_port(&nat);
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.send_to(b"hello", ("127.0.0.1", port)).unwrap();
+        let frame = wait_for_frame(&mut nat, &frames, "datagram for the guest");
+        let datagram = &frame[14 + 20..];
+        let source = (ip(&frame, 14 + 12), be16(datagram, 0));
+        assert_eq!((source.0, be16(datagram, 2)), (GATEWAY, 5353));
+        assert_eq!(&datagram[8..], b"hello");
+        from_guest(&mut nat, packet::udp((GUEST, 5353), source, b"world"));
+        let mut answer = [0u8; 16];
+        let (length, from) = client.recv_from(&mut answer).unwrap();
+        assert_eq!((&answer[..length], from.port()), (&b"world"[..], port));
+    }
+
+    #[test]
+    fn a_taken_host_port_is_an_error() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let SocketAddr::V4(host) = taken.local_addr().unwrap() else { unreachable!() };
+        let (mut nat, _) = nat();
+        assert!(nat.forward(PortForward { protocol: Protocol::Tcp, host, guest_port: 22 }).is_err());
     }
 }

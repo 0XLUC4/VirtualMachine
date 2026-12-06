@@ -124,4 +124,17 @@ mod tests {
         serial.io_write(COM1 + 3, 1, 0x03);
         assert_eq!(console.text(), "");
     }
+
+    #[test]
+    fn a_file_console_writes_each_line() {
+        let path = std::env::temp_dir().join(format!("virtualmachine-serial-{}.log", std::process::id()));
+        let console = Console::to_file(&path).unwrap();
+        let mut serial = Serial::new(console.clone(), None);
+        for byte in b"boot\n" {
+            serial.io_write(COM1, 1, u32::from(*byte));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "boot\n", "flushed at the line's end");
+        drop((serial, console));
+        let _ = std::fs::remove_file(path);
+    }
 }

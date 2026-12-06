@@ -1,25 +1,51 @@
 //! The Bochs debug console: one byte written to the port is one character out. SeaBIOS
 //! and OVMF print their boot log there, which makes it the first window into a guest.
 
+use std::fs::File;
+use std::io::{LineWriter, Write as _};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::bus::Device;
 
-/// What the guest printed, shared with whoever shows it.
+/// What the guest printed, shared with whoever shows it, or written to a file.
 #[derive(Clone, Default)]
-pub struct Console(Arc<Mutex<Vec<u8>>>);
+pub struct Console(Arc<Mutex<Sink>>);
+
+enum Sink {
+    Memory(Vec<u8>),
+    /// Flushed at each line: the file is readable while the machine runs.
+    File(LineWriter<File>),
+}
+
+impl Default for Sink {
+    fn default() -> Self {
+        Sink::Memory(Vec::new())
+    }
+}
 
 impl Console {
+    /// A console that writes to `path`, made empty.
+    pub fn to_file(path: &Path) -> std::io::Result<Self> {
+        Ok(Self(Arc::new(Mutex::new(Sink::File(LineWriter::new(File::create(path)?))))))
+    }
+
+    /// What the guest printed; empty for a file console.
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|poison| poison.into_inner()))
-            .into_owned()
+        match &*self.0.lock().unwrap_or_else(|poison| poison.into_inner()) {
+            Sink::Memory(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Sink::File(_) => String::new(),
+        }
     }
 
     pub(crate) fn push(&self, byte: u8) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .push(byte);
+        match &mut *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) {
+            Sink::Memory(bytes) => bytes.push(byte),
+            // A full disk loses guest output, never the machine.
+            Sink::File(file) => {
+                let _ = file.write_all(&[byte]);
+            }
+        }
     }
 }
 

@@ -211,15 +211,29 @@ mod imp {
         (unsafe { GetAsyncKeyState(i32::from(VK_RCONTROL)) } as u16) & 0x8000 != 0
     }
 
-    /// The main monitor's refresh rate in Hz.
-    pub fn refresh_rate() -> Option<u32> {
-        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    /// The refresh rate in Hz of the monitor showing most of `window`, or of the main
+    /// monitor when there is no window yet.
+    pub fn refresh_rate(window: Option<isize>) -> Option<u32> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+            MONITORINFOEXW, MonitorFromWindow,
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: a live window handle of this process; the info's size is set, and a
+        // MONITORINFOEXW starts with the MONITORINFO the call fills.
+        let device = window.and_then(|window| unsafe {
+            let monitor = MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONEAREST);
+            (!monitor.is_null() && GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0).then_some(info.szDevice)
+        });
         let mut mode = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        // SAFETY: a DEVMODEW with its size set; null means the main display.
-        let found = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+        let name = device.as_ref().map_or(std::ptr::null(), |device| device.as_ptr());
+        // SAFETY: a DEVMODEW with its size set, and a null-terminated device name or null
+        // (the main display).
+        let found = unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) };
         (found != 0 && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
     }
 
@@ -255,7 +269,7 @@ mod imp {
         false
     }
 
-    pub fn refresh_rate() -> Option<u32> {
+    pub fn refresh_rate(_: Option<isize>) -> Option<u32> {
         None
     }
 

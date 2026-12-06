@@ -39,6 +39,14 @@ VGA graphics for DOS, old Windows, TempleOS), and RAM above 4 GB. The "Legacy" s
 picks the VGA card and IDE. Machines set to UEFI boot OVMF (`--uefi --vars vars.fd`) with an
 HPET and a TPM 2.0; Windows Setup is still to be tried there.
 
+Settings follow VirtualBox's classic dialog: a description, boot order (automatic, optical
+or disk first), USB tablet or PS/2 mouse, a new disk (dynamically allocated or fixed size)
+or an existing qcow2/raw image, a second hard disk, the network card's MAC address and
+cable, NAT port forwarding (host IP and port to a guest port, TCP or UDP), and COM1 to a
+log file (`serial.log`). On the command line: `--disk2`, `--boot auto|cdrom|disk`,
+`--pointing tablet|ps2`, `--mac`, `--cable-disconnected`,
+`--forward tcp:127.0.0.1:2222:22` (repeatable), `--serial FILE`.
+
 The window has VirtualBox's menus and host key (Right Ctrl): pause, reset, ACPI shutdown,
 screenshots, full screen, scaling, resolution, disc changes, mouse capture. SeaBIOS, its
 video BIOS, OVMF and virglrenderer come from `firmware/` (`VIRTUALMACHINE_FIRMWARE` to point
@@ -46,9 +54,12 @@ elsewhere).
 
 ## How it works
 
-- Each machine is a folder in `~/VirtualMachine VMs`: `machine.json`, `disk.qcow2`, `vars.fd`
-  (UEFI variables, a raw copy of OVMF's template made at the first start; `vars.qcow2` from
-  earlier versions keeps working), `machine.log`, and `run.json` while running.
+- Each machine is a folder in the default machine folder, `~/VirtualMachine VMs` unless
+  changed in Preferences (title bar): `machine.json`, `disk.qcow2`, `vars.fd` (UEFI
+  variables, a raw copy of OVMF's template made at the first start; `vars.qcow2` from
+  earlier versions keeps working), `machine.log`, and `run.json` while running. Machines
+  elsewhere (an earlier folder, another drive) are listed again with "Add existing
+  machine" (pick its `machine.json`). `settings.json` stays in `~/VirtualMachine VMs`.
 - Machines run detached: they keep running when VirtualMachine closes and are found again at
   the next start through their process.
 - A thread polls each running machine once a second (CPU, memory); a machine runs while its

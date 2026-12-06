@@ -39,6 +39,10 @@ const RAL0: usize = 0x5400;
 const RAH0: usize = 0x5404;
 
 const CTRL_RESET: u32 = 1 << 26;
+const STATUS_LU: u32 = 0x02;
+// PHY status (register 1) and PHY specific status (register 17) link bits.
+const PHY_LINK: u16 = 0x0004;
+const PHY_SPECIFIC_LINK: u16 = 0x0400;
 const CTRL_PHY_RESET: u32 = 1 << 31;
 // Interrupt causes.
 const ICR_TXDW: u32 = 0x01;
@@ -107,6 +111,8 @@ pub struct E1000 {
     /// Frames for the guest, waiting for receive descriptors.
     incoming: VecDeque<Vec<u8>>,
     to_network: Sender<Vec<u8>>,
+    /// The cable is plugged in: the link is up and frames pass.
+    connected: bool,
 }
 
 impl E1000 {
@@ -146,15 +152,27 @@ impl E1000 {
             line: 0,
             incoming: VecDeque::new(),
             to_network,
+            connected: true,
         };
         card.reset(mac);
         card
     }
 
+    /// Plugs the cable in or pulls it: without one the link is down and no frame passes.
+    pub fn with_cable(mut self, connected: bool) -> Self {
+        self.connected = connected;
+        let mac = self.mac();
+        self.reset(mac);
+        let link = |word: &mut u16, bit: u16| *word = if connected { *word | bit } else { *word & !bit };
+        link(&mut self.phy[1], PHY_LINK);
+        link(&mut self.phy[17], PHY_SPECIFIC_LINK);
+        self
+    }
+
     fn reset(&mut self, mac: [u8; 6]) {
         self.registers.fill(0);
-        // Link up, full duplex, 1000 Mb/s.
-        self.registers[STATUS / 4] = 0x8008_0783;
+        // Link up (when cabled), full duplex, 1000 Mb/s.
+        self.registers[STATUS / 4] = if self.connected { 0x8008_0783 } else { 0x8008_0783 & !STATUS_LU };
         self.registers[RAL0 / 4] = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
         self.registers[RAH0 / 4] = u32::from(u16::from_le_bytes([mac[4], mac[5]])) | 0x8000_0000;
         self.pending.clear();
@@ -189,6 +207,9 @@ impl E1000 {
 
     /// Frames from the network for the guest: one interrupt for the lot.
     pub fn receive(&mut self, frames: impl IntoIterator<Item = Vec<u8>>) {
+        if !self.connected {
+            return;
+        }
         for frame in frames {
             if self.incoming.len() < 256 {
                 self.incoming.push_back(frame);
@@ -332,7 +353,9 @@ impl E1000 {
             } else {
                 let mut frame = frame;
                 self.offload(&mut frame, checksums);
-                let _ = self.to_network.send(frame);
+                if self.connected {
+                    let _ = self.to_network.send(frame);
+                }
             }
         }
     }
@@ -395,7 +418,9 @@ impl E1000 {
                 segment[tcp_start + 16..tcp_start + 18].copy_from_slice(&sum.to_be_bytes());
             }
             offset = offset.wrapping_add(chunk.len() as u32);
-            let _ = self.to_network.send(segment);
+            if self.connected {
+                let _ = self.to_network.send(segment);
+            }
         }
     }
 
@@ -661,6 +686,22 @@ mod tests {
         card.write(MDIC, 1 << 27 | 1 << 21 | 1 << 16);
         assert_eq!(card.read(MDIC) & 0xFFFF, 0x796D);
         assert_ne!(card.read(MDIC) & 1 << 28, 0);
+    }
+
+    #[test]
+    fn an_unplugged_cable_has_no_link() {
+        let (card, receiver) = card();
+        let mut card = card.with_cable(false);
+        assert_eq!(card.read(STATUS) & STATUS_LU, 0);
+        card.write(MDIC, 1 << 27 | 1 << 21 | 1 << 16);
+        assert_eq!(card.read(MDIC) as u16 & PHY_LINK, 0);
+        card.write(CTRL, CTRL_RESET);
+        assert_eq!(card.read(STATUS) & STATUS_LU, 0, "a reset keeps the link down");
+        card.receive([vec![0u8; 60]]);
+        assert!(card.incoming.is_empty());
+        assert!(receiver.try_recv().is_err());
+        let card = card.with_cable(true);
+        assert_ne!(card.registers[STATUS / 4] & STATUS_LU, 0);
     }
 
     /// A 3000-byte TCP payload split at an MSS of 1000, each segment with good checksums.

@@ -38,15 +38,11 @@ pub fn spawn() -> async_channel::Receiver<LiveMap> {
 }
 
 fn poll(system: &mut System, cores: f32) -> LiveMap {
-    let Ok(entries) = fs::read_dir(vm::root()) else {
-        return LiveMap::new();
-    };
-    let running: Vec<_> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let dir = entry.path();
+    let running: Vec<_> = vm::machine_dirs()
+        .into_iter()
+        .filter_map(|dir| {
             let info = vm::run_info(&dir)?;
-            Some((entry.file_name().to_string_lossy().into_owned(), dir, info))
+            Some((vm::id(&dir), dir, info))
         })
         .collect();
     // All processes: refreshing chosen pids keeps ended ones listed, so a machine whose

@@ -1,7 +1,8 @@
 //! Creating a machine, or changing the settings of a stopped one, as VirtualBox's settings:
 //! sections on the left, sliders for memory, processors and disk.
 
-use std::path::PathBuf;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -10,10 +11,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::theme::{Palette, alpha};
-use crate::ui::{button, icon, memory_mb, primary_button, segment, segments};
-use crate::vm::{self, Clipboard, Config, Graphics, Machine, Os, Storage};
+use crate::ui::{button, icon, icon_button, memory_mb, primary_button, segment, segments, tooltip};
+use crate::vm::{
+    self, BootOrder, Clipboard, Config, Graphics, Machine, Os, Pointing, PortForward, Protocol, SerialPort, Storage,
+};
 
 const MAX_DISK_GB: u32 = 2048;
+const GIB: u64 = 1 << 30;
 const MIN_MEMORY_MB: u32 = 256;
 /// Refresh rates offered besides following the host's monitor.
 const REFRESH_RATES: [u32; 8] = [60, 75, 100, 120, 144, 165, 240, 360];
@@ -48,17 +52,19 @@ enum Section {
     Display,
     Storage,
     Network,
+    Serial,
     Audio,
     SharedFolders,
 }
 
 impl Section {
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::General,
         Section::System,
         Section::Display,
         Section::Storage,
         Section::Network,
+        Section::Serial,
         Section::Audio,
         Section::SharedFolders,
     ];
@@ -70,6 +76,7 @@ impl Section {
             Section::Display => "Display",
             Section::Storage => "Storage",
             Section::Network => "Network",
+            Section::Serial => "Serial port",
             Section::Audio => "Audio",
             Section::SharedFolders => "Shared folders",
         }
@@ -82,6 +89,7 @@ impl Section {
             Section::Display => "app/monitor.svg",
             Section::Storage => "app/hard-drive.svg",
             Section::Network => "app/network.svg",
+            Section::Serial => "app/scroll-text.svg",
             Section::Audio => "app/volume-2.svg",
             Section::SharedFolders => "app/folder-open.svg",
         }
@@ -92,6 +100,25 @@ impl Section {
 struct Amount {
     slider: Entity<SliderState>,
     field: Entity<InputState>,
+}
+
+/// Where a hard disk comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskSource {
+    /// None: for the second disk only.
+    None,
+    /// A new qcow2 image in the machine's folder.
+    New,
+    /// A disk image anywhere, qcow2 or raw.
+    Existing,
+}
+
+/// A port forwarding rule being edited.
+struct ForwardRow {
+    protocol: Protocol,
+    host_ip: Entity<InputState>,
+    host_port: Entity<InputState>,
+    guest_port: Entity<InputState>,
 }
 
 pub struct VmForm {
@@ -111,12 +138,26 @@ pub struct VmForm {
     acceleration_3d: bool,
     storage: Storage,
     clipboard: Clipboard,
+    boot_order: BootOrder,
+    pointing: Pointing,
+    serial: SerialPort,
+    cable_connected: bool,
+    /// The first disk of a new machine; an existing machine keeps its own.
+    disk_source: DiskSource,
+    disk_fixed: bool,
+    second_source: DiskSource,
+    forwards: Vec<ForwardRow>,
     name: Entity<InputState>,
+    description: Entity<InputState>,
     iso: Entity<InputState>,
     shared_folder: Entity<InputState>,
+    disk_image: Entity<InputState>,
+    second_image: Entity<InputState>,
+    mac: Entity<InputState>,
     memory: Amount,
     cpus: Amount,
     disk: Amount,
+    second_disk: Amount,
     error: Option<SharedString>,
     saving: bool,
     _subscriptions: Vec<Subscription>,
@@ -148,6 +189,26 @@ impl VmForm {
                 .placeholder("A host folder, optional")
                 .default_value(folder)
         });
+        let description = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Optional")
+                .default_value(config.description.clone())
+        });
+        let disk_image = cx.new(|cx| InputState::new(window, cx).placeholder("A disk image (.qcow2, .img)"));
+        let second = editing.as_ref().and_then(Machine::second_disk);
+        let second_text = second.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
+        let second_image = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("A disk image (.qcow2, .img)")
+                .default_value(second_text)
+        });
+        let mac = config.mac_address.clone().unwrap_or_else(|| vm::DEFAULT_MAC.to_owned());
+        let mac = cx.new(|cx| InputState::new(window, cx).default_value(mac));
+        let forwards = config
+            .port_forwards
+            .iter()
+            .map(|forward| Self::forward_row(Some(*forward), window, cx))
+            .collect();
         let mut subscriptions = Vec::new();
         let min_disk = editing.as_ref().map_or(1, |machine| machine.config.disk_gb);
         let memory = Self::amount(
@@ -160,6 +221,7 @@ impl VmForm {
         );
         let cpus = Self::amount(config.cpus, (1, host.cpus.max(1)), 1, window, cx, &mut subscriptions);
         let disk = Self::amount(config.disk_gb, (min_disk, MAX_DISK_GB), 1, window, cx, &mut subscriptions);
+        let second_disk = Self::amount(16, (1, MAX_DISK_GB), 1, window, cx, &mut subscriptions);
         name.update(cx, |state, cx| state.focus(window, cx));
         Self {
             editing,
@@ -176,12 +238,25 @@ impl VmForm {
             acceleration_3d: config.acceleration_3d,
             storage: config.storage,
             clipboard: config.clipboard,
+            boot_order: config.boot_order,
+            pointing: config.pointing,
+            serial: config.serial,
+            cable_connected: config.cable_connected,
+            disk_source: DiskSource::New,
+            disk_fixed: config.disk_fixed,
+            second_source: if second.is_some() { DiskSource::Existing } else { DiskSource::None },
+            forwards,
             name,
+            description,
             iso,
             shared_folder,
+            disk_image,
+            second_image,
+            mac,
             memory,
             cpus,
             disk,
+            second_disk,
             error: None,
             saving: false,
             _subscriptions: subscriptions,
@@ -227,6 +302,24 @@ impl VmForm {
             }
         }));
         Amount { slider, field }
+    }
+
+    /// A rule's fields, from `forward` or empty for a new rule (TCP, this host only).
+    fn forward_row(forward: Option<PortForward>, window: &mut Window, cx: &mut Context<Self>) -> ForwardRow {
+        let text = |value: Option<String>, placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .default_value(value.unwrap_or_default())
+            })
+        };
+        let host_ip = forward.map_or(Ipv4Addr::LOCALHOST, |forward| forward.host_ip).to_string();
+        ForwardRow {
+            protocol: forward.map_or(Protocol::Tcp, |forward| forward.protocol),
+            host_ip: text(Some(host_ip), "127.0.0.1", window, cx),
+            host_port: text(forward.map(|forward| forward.host_port.to_string()), "8080", window, cx),
+            guest_port: text(forward.map(|forward| forward.guest_port.to_string()), "80", window, cx),
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -275,6 +368,27 @@ impl VmForm {
                 return;
             };
             this.update_in(cx, |form, window, cx| form.set_iso(path, window, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Puts a file or folder the user picks into `field`.
+    fn browse_into(&mut self, field: Entity<InputState>, files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files,
+            directories: !files,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |_, window, cx| Self::set_text(&field, path.display().to_string(), window, cx))
+                .ok();
         })
         .detach();
     }
@@ -329,12 +443,19 @@ impl VmForm {
         {
             return Err(format!("No folder at {} (Shared folders).", path.display()));
         }
+        let (disk, disk_gb, disk_fixed) = self.first_disk(cx)?;
+        let (second_disk, second_disk_gb) = self.second_disk(cx)?;
+        let mac = self.mac.read(cx).value().trim().to_uppercase();
+        if !vm::valid_mac(&mac) {
+            return Err(format!("\"{mac}\" is not a MAC address (Network)."));
+        }
+        let port_forwards = self.port_forwards(cx)?;
         Ok(Config {
             name,
             os: self.os,
             memory_mb: Self::number(&self.memory, "Memory", cx)?,
             cpus: Self::number(&self.cpus, "Processors", cx)?,
-            disk_gb: Self::number(&self.disk, "Disk", cx)?,
+            disk_gb,
             iso,
             uefi: self.uefi,
             network: self.network,
@@ -346,7 +467,111 @@ impl VmForm {
             shared_folder,
             clipboard: self.clipboard,
             acceleration_3d: self.acceleration_3d,
+            description: self.description.read(cx).value().trim().to_owned(),
+            disk,
+            disk_fixed,
+            second_disk,
+            second_disk_gb,
+            boot_order: self.boot_order,
+            pointing: self.pointing,
+            mac_address: Some(mac),
+            cable_connected: self.cable_connected,
+            port_forwards,
+            serial: self.serial,
         })
+    }
+
+    /// A disk image path typed in `field`, which must exist, and its size in GB.
+    fn image(field: &Entity<InputState>, what: &str, cx: &App) -> Result<(PathBuf, u32), String> {
+        let text = field.read(cx).value().trim().trim_matches('"').to_owned();
+        let path = PathBuf::from(&text);
+        if text.is_empty() || !path.is_file() {
+            return Err(format!("Choose an existing disk image for the {what} (Storage)."));
+        }
+        let size = vm::image_size(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        Ok((path, u32::try_from(size.div_ceil(GIB)).unwrap_or(u32::MAX)))
+    }
+
+    /// The first disk: its path, size in GB and whether its space is reserved.
+    fn first_disk(&self, cx: &App) -> Result<(PathBuf, u32, bool), String> {
+        if let Some(machine) = &self.editing {
+            let config = &machine.config;
+            let gb = match self.disk_resizable() {
+                true => Self::number(&self.disk, "Disk", cx)?,
+                false => config.disk_gb,
+            };
+            return Ok((config.disk.clone(), gb, config.disk_fixed));
+        }
+        match self.disk_source {
+            DiskSource::Existing => {
+                let (path, gb) = Self::image(&self.disk_image, "hard disk", cx)?;
+                Ok((path, gb, false))
+            }
+            DiskSource::New | DiskSource::None => {
+                Ok(("disk.qcow2".into(), Self::number(&self.disk, "Disk", cx)?, self.disk_fixed))
+            }
+        }
+    }
+
+    /// Whether the machine's disk can grow here: a qcow2 image.
+    fn disk_resizable(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_none_or(|machine| virtualmachine_engine::qcow2::Qcow2::detect(&machine.disk()))
+    }
+
+    /// The second disk, kept as it was when unchanged; a new one gets the first free name.
+    fn second_disk(&self, cx: &App) -> Result<(Option<PathBuf>, u32), String> {
+        match self.second_source {
+            DiskSource::None => Ok((None, 0)),
+            DiskSource::New => {
+                let dir = self.editing.as_ref().map(|machine| machine.dir.as_path());
+                let name = (2..)
+                    .map(|n| PathBuf::from(format!("disk{n}.qcow2")))
+                    .find(|name| dir.is_none_or(|dir: &Path| !dir.join(name).exists()))
+                    .unwrap_or_default();
+                Ok((Some(name), Self::number(&self.second_disk, "Second disk", cx)?))
+            }
+            DiskSource::Existing => {
+                let (path, gb) = Self::image(&self.second_image, "second hard disk", cx)?;
+                let current = self.editing.as_ref().and_then(|machine| Some((machine.second_disk()?, &machine.config)));
+                match current {
+                    Some((current, config)) if current == path => Ok((config.second_disk.clone(), gb)),
+                    _ => Ok((Some(path), gb)),
+                }
+            }
+        }
+    }
+
+    fn port_forwards(&self, cx: &App) -> Result<Vec<PortForward>, String> {
+        let mut forwards: Vec<PortForward> = Vec::new();
+        for (index, row) in self.forwards.iter().enumerate() {
+            let rule = index + 1;
+            let text = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
+            let port = |field: &Entity<InputState>, what: &str| {
+                text(field)
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&port| port != 0)
+                    .ok_or_else(|| format!("Port forwarding rule {rule}: the {what} port must be 1 to 65535 (Network)."))
+            };
+            let forward = PortForward {
+                protocol: row.protocol,
+                host_ip: text(&row.host_ip).parse().map_err(|_| {
+                    format!("Port forwarding rule {rule}: the host IP must be an IPv4 address such as 127.0.0.1 (Network).")
+                })?,
+                host_port: port(&row.host_port, "host")?,
+                guest_port: port(&row.guest_port, "guest")?,
+            };
+            if forwards
+                .iter()
+                .any(|other| other.protocol == forward.protocol && other.host_port == forward.host_port)
+            {
+                return Err(format!("Port forwarding rule {rule}: host port {} is used twice (Network).", forward.host_port));
+            }
+            forwards.push(forward);
+        }
+        Ok(forwards)
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -393,6 +618,32 @@ impl VmForm {
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
             .child(control)
             .when_some(hint, |this, hint| this.child(div().text_xs().text_color(p.text_faint).child(hint)))
+    }
+
+    /// Segments for `options`, the chosen one lit; clicking one hands its value to `pick`.
+    fn choice<T: Copy + PartialEq + 'static>(
+        id: &'static str,
+        options: &[(T, &'static str)],
+        chosen: T,
+        pick: fn(&mut Self, T),
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        segments(p).children(options.iter().enumerate().map(|(index, &(value, label))| {
+            segment((id, index), label, chosen == value, p).on_click(cx.listener(move |form, _, _, cx| {
+                pick(form, value);
+                cx.notify();
+            }))
+        }))
+    }
+
+    /// A path field with a Browse button that fills it.
+    fn path_field(&self, id: &'static str, field: &Entity<InputState>, files: bool, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let target = field.clone();
+        h_flex().gap_2().child(div().flex_1().child(Input::new(field))).child(
+            button(id, "app/folder-open.svg", "Browse", true, p)
+                .on_click(cx.listener(move |form, _, window, cx| form.browse_into(target.clone(), files, window, cx))),
+        )
     }
 
     /// A slider with its field and unit, and the scale's ends below.
@@ -456,10 +707,25 @@ impl VmForm {
                 },
             ))
         }));
+        let location = match &self.editing {
+            Some(machine) => machine.dir.display().to_string(),
+            None => vm::root().display().to_string(),
+        };
+        let location_hint = match self.editing {
+            Some(_) => "The machine's folder: its settings, disks, logs and UEFI variables.",
+            None => "A folder for the machine is made in the default machine folder (Preferences, in the title bar).",
+        };
         v_flex()
             .gap_5()
             .child(Self::field("Name", None, Input::new(&self.name), p))
             .child(Self::field("Operating system", None, os_choice, p))
+            .child(Self::field("Description", None, Input::new(&self.description), p))
+            .child(Self::field(
+                "Location",
+                Some(location_hint.to_owned()),
+                div().text_sm().text_color(p.text_dim).child(location),
+                p,
+            ))
             .child(Self::field(
                 "Engine",
                 Some(
@@ -495,6 +761,11 @@ impl VmForm {
                     }),
             );
         let memory_ends = (memory_mb(MIN_MEMORY_MB), memory_mb(self.host.memory_mb));
+        let boot_options = BootOrder::ALL.map(|order| (order, order.label()));
+        let boot_order = Self::choice("boot", &boot_options, self.boot_order, |form, order| form.boot_order = order, p, cx);
+        let pointing_options = Pointing::ALL.map(|pointing| (pointing, pointing.label()));
+        let pointing =
+            Self::choice("pointing", &pointing_options, self.pointing, |form, pointing| form.pointing = pointing, p, cx);
         v_flex()
             .gap_5()
             .child(
@@ -508,6 +779,25 @@ impl VmForm {
                 "Processors",
                 Some(format!("The host has {} logical processors.", self.host.cpus)),
                 Self::slider(&self.cpus, "CPU", ("1".into(), self.host.cpus.to_string()), p),
+                p,
+            ))
+            .child(Self::field(
+                "Boot order",
+                Some(match self.boot_order {
+                    BootOrder::Automatic => "The installer disc while the disk holds no system, the disk once it does.",
+                    BootOrder::OpticalFirst => "The disc in the optical drive first, even once a system is installed.",
+                    BootOrder::DiskFirst => "The hard disk first; the disc starts only when the disk does not.",
+                }.to_owned()),
+                boot_order,
+                p,
+            ))
+            .child(Self::field(
+                "Pointing device",
+                Some(match self.pointing {
+                    Pointing::UsbTablet => "Absolute: the pointer goes in and out of the window freely where the guest drives USB.",
+                    Pointing::Ps2Mouse => "For systems without USB: the window captures the mouse on click, Right Ctrl releases it.",
+                }.to_owned()),
+                pointing,
                 p,
             ))
             .child(Self::field(
@@ -623,7 +913,7 @@ impl VmForm {
             ))
             .child(Self::field(
                 "Refresh rate",
-                Some("What the guest's monitor offers: following your screen gives the guest its full smoothness (240 Hz on a 240 Hz screen).".to_owned()),
+                Some("What the guest's monitor offers. Monitor follows the screen the machine's window is on, whatever its rate (240 Hz on a 240 Hz screen); a new rate reaches the guest at its next start.".to_owned()),
                 rates,
                 p,
             ))
@@ -652,7 +942,6 @@ impl VmForm {
     }
 
     fn storage(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let creating = self.editing.is_none();
         let iso = h_flex()
             .gap_2()
             .child(div().flex_1().child(Input::new(&self.iso)))
@@ -661,6 +950,70 @@ impl VmForm {
                     .on_click(cx.listener(|form, _, window, cx| form.browse(window, cx))),
             );
         let min_disk = self.disk.slider.read(cx).min_value() as u32;
+        let size_slider = Self::slider(&self.disk, "GB", (format!("{min_disk} GB"), format!("{MAX_DISK_GB} GB")), p);
+        let hard_disk = match &self.editing {
+            Some(machine) => {
+                let config = &machine.config;
+                let allocation = if config.disk_fixed { "Fixed size" } else { "Dynamically allocated" };
+                let file = machine.disk().display().to_string();
+                let (control, hint) = match self.disk_resizable() {
+                    true => (size_slider, format!("{file}, {allocation}. Can grow, never shrink: extend the partition in the guest after.")),
+                    false => (
+                        div().text_sm().text_color(p.text_dim).child(format!("{} GB", config.disk_gb)),
+                        format!("{file}. A raw image keeps its size."),
+                    ),
+                };
+                Self::field("Hard disk", Some(hint), control, p)
+            }
+            None => {
+                let sources = [(DiskSource::New, "Create a new disk"), (DiskSource::Existing, "Use an existing disk")];
+                let source = Self::choice("disk-source", &sources, self.disk_source, |form, source| form.disk_source = source, p, cx);
+                let allocations = [(false, "Dynamically allocated"), (true, "Fixed size")];
+                let allocation = Self::choice("allocation", &allocations, self.disk_fixed, |form, fixed| form.disk_fixed = fixed, p, cx);
+                let body = match self.disk_source {
+                    DiskSource::Existing => v_flex().gap_1p5().child(self.path_field("browse-disk", &self.disk_image, true, p, cx)).child(
+                        div().text_xs().text_color(p.text_faint).child(
+                            "A qcow2 or raw image, used where it is: deleting the machine keeps it. Snapshots need qcow2.",
+                        ),
+                    ),
+                    DiskSource::New | DiskSource::None => v_flex()
+                        .gap_3()
+                        .child(size_slider)
+                        .child(Self::field(
+                            "Allocation",
+                            Some(if self.disk_fixed {
+                                "Fixed size: the whole size is reserved on the host now; the disk never grows.".to_owned()
+                            } else {
+                                "Dynamically allocated: grows as the guest writes, it starts small.".to_owned()
+                            }),
+                            allocation,
+                            p,
+                        )),
+                };
+                Self::field("Hard disk", None, v_flex().gap_3().child(source).child(body), p)
+            }
+        };
+        let second_sources = [
+            (DiskSource::None, "None"),
+            (DiskSource::New, "New disk"),
+            (DiskSource::Existing, "Existing disk"),
+        ];
+        let second_source =
+            Self::choice("second-source", &second_sources, self.second_source, |form, source| form.second_source = source, p, cx);
+        let second_body = match self.second_source {
+            DiskSource::None => None,
+            DiskSource::New => Some(
+                v_flex()
+                    .gap_1p5()
+                    .child(Self::slider(&self.second_disk, "GB", ("1 GB".into(), format!("{MAX_DISK_GB} GB")), p))
+                    .child(div().text_xs().text_color(p.text_faint).child(if self.disk_fixed {
+                        "A new qcow2 image in the machine's folder, fixed size as the first disk."
+                    } else {
+                        "A new qcow2 image in the machine's folder, dynamically allocated as the first disk."
+                    })),
+            ),
+            DiskSource::Existing => Some(v_flex().child(self.path_field("browse-second", &self.second_image, true, p, cx))),
+        };
         let controller = segments(p).children(Storage::ALL.iter().enumerate().map(|(index, &storage)| {
             segment(("storage", index), storage.label(), self.storage == storage, p).on_click(cx.listener(
                 move |form, _, _, cx| {
@@ -681,14 +1034,11 @@ impl VmForm {
                 iso,
                 p,
             ))
+            .child(hard_disk)
             .child(Self::field(
-                "Hard disk size",
-                Some(if creating {
-                    "Dynamically allocated: grows as the guest writes, it starts small.".to_owned()
-                } else {
-                    "Can grow, never shrink. Extend the partition in the guest after.".to_owned()
-                }),
-                Self::slider(&self.disk, "GB", (format!("{min_disk} GB"), format!("{MAX_DISK_GB} GB")), p),
+                "Second hard disk",
+                Some("On the same controller, after the first disk. Detaching it keeps its file.".to_owned()),
+                v_flex().gap_3().child(second_source).children(second_body),
                 p,
             ))
             .child(Self::field(
@@ -761,6 +1111,13 @@ impl VmForm {
                 form.network = false;
                 cx.notify();
             })));
+        let cables = [(true, "Connected"), (false, "Disconnected")];
+        let cable = Self::choice("cable", &cables, self.cable_connected, |form, connected| form.cable_connected = connected, p, cx);
+        let mac = h_flex().gap_2().child(div().flex_1().child(Input::new(&self.mac))).child(
+            button("refresh-mac", "app/rotate-ccw.svg", "Refresh", true, p).on_click(cx.listener(|form, _, window, cx| {
+                Self::set_text(&form.mac, vm::random_mac(), window, cx);
+            })),
+        );
         v_flex()
             .gap_5()
             .child(Self::field("Network adapter", None, toggle, p))
@@ -773,7 +1130,107 @@ impl VmForm {
             .child(Self::field(
                 "Adapter type",
                 None,
-                div().text_sm().text_color(p.text_dim).child("Intel PRO/1000 (e1000)"),
+                div().text_sm().text_color(p.text_dim).child("Intel PRO/1000 MT Desktop (82540EM)"),
+                p,
+            ))
+            .child(Self::field(
+                "MAC address",
+                Some("Unique per machine, so two machines on one network do not clash.".to_owned()),
+                mac,
+                p,
+            ))
+            .child(Self::field(
+                "Cable",
+                Some("Disconnected: the guest sees a card with no link.".to_owned()),
+                cable,
+                p,
+            ))
+            .child(Self::field(
+                "Port forwarding",
+                Some(
+                    "Connections to the host's port reach the guest's (at 10.0.2.15). Host IP 127.0.0.1 is this computer only, 0.0.0.0 every network."
+                        .to_owned(),
+                ),
+                self.forwarding(p, cx),
+                p,
+            ))
+    }
+
+    /// The forwarding rules as rows of fields, as VirtualBox's Port Forwarding table.
+    fn forwarding(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let header = h_flex()
+            .gap_2()
+            .text_xs()
+            .text_color(p.text_faint)
+            .child(div().w(px(104.0)).child("Protocol"))
+            .child(div().flex_1().child("Host IP"))
+            .child(div().w(px(84.0)).child("Host port"))
+            .child(div().w(px(84.0)).child("Guest port"))
+            .child(div().w(px(26.0)));
+        let rows = self.forwards.iter().enumerate().map(|(index, row)| {
+            let protocols = segments(p).w(px(104.0)).children([Protocol::Tcp, Protocol::Udp].into_iter().enumerate().map(
+                |(choice, protocol)| {
+                    segment(("protocol", index * 2 + choice), protocol.label(), row.protocol == protocol, p).on_click(
+                        cx.listener(move |form, _, _, cx| {
+                            if let Some(row) = form.forwards.get_mut(index) {
+                                row.protocol = protocol;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                },
+            ));
+            h_flex()
+                .gap_2()
+                .child(protocols)
+                .child(div().flex_1().child(Input::new(&row.host_ip)))
+                .child(div().w(px(84.0)).child(Input::new(&row.host_port)))
+                .child(div().w(px(84.0)).child(Input::new(&row.guest_port)))
+                .child(
+                    icon_button(("remove-forward", index), "app/x.svg", p)
+                        .tooltip(tooltip("Remove the rule"))
+                        .on_click(cx.listener(move |form, _, _, cx| {
+                            if index < form.forwards.len() {
+                                form.forwards.remove(index);
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+        v_flex()
+            .gap_2()
+            .when(!self.forwards.is_empty(), |this| this.child(header))
+            .children(rows)
+            .child(
+                h_flex().child(button("add-forward", "app/plus.svg", "Add rule", true, p).on_click(cx.listener(
+                    |form, _, window, cx| {
+                        let row = Self::forward_row(None, window, cx);
+                        form.forwards.push(row);
+                        cx.notify();
+                    },
+                ))),
+            )
+    }
+
+    fn serial(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let modes = SerialPort::ALL.map(|mode| (mode, mode.label()));
+        let mode = Self::choice("serial", &modes, self.serial, |form, mode| form.serial = mode, p, cx);
+        let file = match &self.editing {
+            Some(machine) => machine.serial_log().display().to_string(),
+            None => "serial.log in the machine's folder".to_owned(),
+        };
+        v_flex()
+            .gap_5()
+            .child(Self::field("Port", None, div().text_sm().text_color(p.text_dim).child("COM1 (I/O 0x3F8, IRQ 4)"), p))
+            .child(Self::field(
+                "Port mode",
+                Some(match self.serial {
+                    SerialPort::Disconnected => "The port is there; what the guest sends goes nowhere.".to_owned(),
+                    SerialPort::LogFile => format!(
+                        "What the guest sends goes to {file}, emptied at each start. Linux writes its boot messages there with console=ttyS0."
+                    ),
+                }),
+                mode,
                 p,
             ))
     }
@@ -845,6 +1302,7 @@ impl Render for VmForm {
             Section::Display => self.display(&p, cx),
             Section::Storage => self.storage(&p, cx),
             Section::Network => self.network(&p, cx),
+            Section::Serial => self.serial(&p, cx),
             Section::Audio => self.audio(&p, cx),
             Section::SharedFolders => self.shared_folders(&p, cx),
         };

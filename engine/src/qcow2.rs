@@ -152,6 +152,88 @@ fn create_with(path: &Path, size: u64, cluster_bits: u32) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Makes a qcow2 image of `size` bytes with every cluster allocated up front, as
+/// `qemu-img create -o preallocation=falloc`: the host reserves the whole disk now, and the
+/// guest's writes never grow the file. Clusters read as zeros (the file is extended, not
+/// written). Layout: header, refcount table, refcount blocks, L1, L2 tables, data.
+pub fn create_preallocated(path: &Path, size: u64) -> io::Result<()> {
+    preallocate_with(path, size, CLUSTER_BITS)
+}
+
+fn preallocate_with(path: &Path, size: u64, cluster_bits: u32) -> io::Result<()> {
+    let size = size.next_multiple_of(512);
+    let cluster = 1u64 << cluster_bits;
+    let l2_entries = cluster / 8;
+    let data = size.div_ceil(cluster);
+    let l2_tables = data.div_ceil(l2_entries);
+    let l1_size = l1_entries(size, cluster_bits);
+    let l1_clusters = (l1_size as u64 * 8).div_ceil(cluster).max(1);
+    // 16-bit refcounts: a block counts cluster / 2 clusters, itself and the other blocks included.
+    let per_block = cluster / 2;
+    let mut blocks = 1;
+    while (2 + blocks + l1_clusters + l2_tables + data).div_ceil(per_block) > blocks {
+        blocks += 1;
+    }
+    if blocks > l2_entries {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "disk too large for a new qcow2 image"));
+    }
+    let total = 2 + blocks + l1_clusters + l2_tables + data;
+    let l1_offset = (2 + blocks) * cluster;
+    let l2_offset = l1_offset + l1_clusters * cluster;
+    let data_offset = l2_offset + l2_tables * cluster;
+
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let made = (|| {
+        file.set_len(total * cluster)?;
+        let mut header = vec![0u8; cluster as usize];
+        header[0..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&3u32.to_be_bytes());
+        header[20..24].copy_from_slice(&cluster_bits.to_be_bytes());
+        header[24..32].copy_from_slice(&size.to_be_bytes());
+        header[36..40].copy_from_slice(&u32::try_from(l1_size).map_err(|_| invalid("disk too large"))?.to_be_bytes());
+        header[40..48].copy_from_slice(&l1_offset.to_be_bytes());
+        header[48..56].copy_from_slice(&cluster.to_be_bytes());
+        header[56..60].copy_from_slice(&1u32.to_be_bytes());
+        header[96..100].copy_from_slice(&4u32.to_be_bytes());
+        header[100..104].copy_from_slice(&HEADER_LENGTH.to_be_bytes());
+        file.write_all(&header)?;
+        let table: Vec<u8> = (0..l2_entries)
+            .flat_map(|index| (if index < blocks { (2 + index) * cluster } else { 0 }).to_be_bytes())
+            .collect();
+        file.write_all(&table)?;
+        // Every cluster of the file is used once.
+        for block in 0..blocks {
+            let counted = total.saturating_sub(block * per_block).min(per_block);
+            let mut counts = vec![0u8; cluster as usize];
+            for entry in counts.as_chunks_mut::<2>().0.iter_mut().take(counted as usize) {
+                *entry = 1u16.to_be_bytes();
+            }
+            file.write_all(&counts)?;
+        }
+        let mut l1 = vec![0u8; (l1_clusters * cluster) as usize];
+        for (index, entry) in l1.as_chunks_mut::<8>().0.iter_mut().take(l2_tables as usize).enumerate() {
+            *entry = ((l2_offset + index as u64 * cluster) | COPIED).to_be_bytes();
+        }
+        file.write_all(&l1)?;
+        for table in 0..l2_tables {
+            let mut l2 = vec![0u8; cluster as usize];
+            for (index, entry) in l2.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let guest = table * l2_entries + index as u64;
+                if guest < data {
+                    *entry = ((data_offset + guest * cluster) | COPIED).to_be_bytes();
+                }
+            }
+            file.write_all(&l2)?;
+        }
+        file.sync_all()
+    })();
+    if made.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    made
+}
+
 /// L1 entries covering `size` bytes: each holds one L2 table of cluster / 8 clusters.
 fn l1_entries(size: u64, cluster_bits: u32) -> usize {
     size.div_ceil(1 << (2 * cluster_bits - 3)) as usize
@@ -835,6 +917,34 @@ mod tests {
         assert_eq!(read(&mut image, 900 << 20, 4096), pattern(4, 4096));
         assert!(read(&mut image, 500 << 20, 4096).iter().all(|&byte| byte == 0));
         drop(image);
+        assert_consistent(&path);
+        assert_qemu_img_check(&path);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Preallocated images have every cluster in place and count them right, across several
+    /// refcount blocks (small clusters make many), and work as any image.
+    #[test]
+    fn preallocated_images_reserve_every_cluster() {
+        let path = scratch("preallocated");
+        preallocate_with(&path, 300 << 10, 9).unwrap();
+        let file_size = std::fs::metadata(&path).unwrap().len();
+        assert!(file_size > 300 << 10, "the data clusters are in the file");
+        {
+            let mut image = Qcow2::open(&path, false).unwrap();
+            assert_eq!(image.len(), 300 << 10);
+            assert!(read(&mut image, 0, 300 << 10).iter().all(|&byte| byte == 0));
+            image.write_at(1000, &pattern(7, 5000)).unwrap();
+            image.write_at((300 << 10) - 512, &pattern(8, 512)).unwrap();
+            assert_eq!(read(&mut image, 1000, 5000), pattern(7, 5000));
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), file_size, "writes do not grow the file");
+        assert_consistent(&path);
+        assert_qemu_img_check(&path);
+        let _ = std::fs::remove_file(&path);
+
+        create_preallocated(&path, 64 << 20).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 64 << 20);
         assert_consistent(&path);
         assert_qemu_img_check(&path);
         let _ = std::fs::remove_file(path);

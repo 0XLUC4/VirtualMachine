@@ -20,7 +20,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use virtualmachine_engine::devices::virtio::gpu::Display;
-use virtualmachine_engine::devices::{Graphics, Screen, StorageController};
+use virtualmachine_engine::devices::{BootOrder, Graphics, Pointing, Screen, StorageController};
+use virtualmachine_engine::net::nat::{PortForward, Protocol};
 use host::{HostCursor, PointerImage};
 use keymap::{DELETE, LEFT_ALT, LEFT_CONTROL, LEFT_SHIFT, ScanCode};
 use machine::{Firmware, Setup, Shared};
@@ -32,10 +33,8 @@ const FRAME: Duration = Duration::from_millis(16);
 /// Pixels of a precise (touchpad) scroll that make one wheel notch.
 const WHEEL_PIXELS: f32 = 120.0;
 
-/// How often the screen is looked at: once per frame of the host monitor (240 Hz included).
-fn frame_interval() -> Duration {
-    host::refresh_rate().map_or(FRAME, |hz| Duration::from_secs_f64(1.0 / f64::from(hz)))
-}
+/// How often the window asks which monitor it is on: it may be dragged to another one.
+const MONITOR_PERIOD: Duration = Duration::from_secs(1);
 /// How often the status bar is redrawn when the picture does not change.
 const STATUS_PERIOD: Duration = Duration::from_millis(250);
 /// How long the window keeps a size before the guest display follows it: a drag of the
@@ -173,6 +172,13 @@ struct VmWindow {
     open_menu: Option<Menu>,
     notice: Option<(SharedString, Instant)>,
     redrawn: Instant,
+    /// The window's handle, for the monitor it is on.
+    hwnd: Option<isize>,
+    /// The guest's monitor follows the host monitor's refresh rate (no rate was chosen).
+    follow_monitor: bool,
+    /// The refresh rate of the monitor the window is on, when known, and when it was read.
+    monitor_hz: Option<u32>,
+    monitor_checked: Instant,
     _tick: Task<()>,
     _frames: Task<()>,
     _activation: Subscription,
@@ -183,18 +189,23 @@ impl VmWindow {
         machine: Shared,
         name: SharedString,
         frames: async_channel::Receiver<()>,
+        follow_monitor: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let interval = frame_interval();
+        // Once per frame of the monitor the window is on (240 Hz included).
         let tick = cx.spawn_in(window, async move |this, cx| {
+            let mut interval = FRAME;
             loop {
                 cx.background_executor().timer(interval).await;
-                if this
-                    .update_in(cx, |view, window, cx| view.refresh(window, cx))
-                    .is_err()
-                {
-                    break;
+                let next = this.update_in(cx, |view, window, cx| {
+                    view.refresh(window, cx);
+                    view.follow_monitor_rate();
+                    view.monitor_hz.map_or(FRAME, |hz| Duration::from_secs_f64(1.0 / f64::from(hz)))
+                });
+                match next {
+                    Ok(next) => interval = next,
+                    Err(_) => break,
                 }
             }
         });
@@ -209,10 +220,12 @@ impl VmWindow {
             }
         });
         let mut cursor = HostCursor::default();
+        let mut hwnd = None;
         if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window)
             && let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw()
         {
             cursor.attach(handle.hwnd.get());
+            hwnd = Some(handle.hwnd.get());
         }
         // Switching to another window gives the mouse back.
         let activation = cx.observe_window_activation(window, |this, window, _| {
@@ -251,9 +264,29 @@ impl VmWindow {
             open_menu: None,
             notice: None,
             redrawn: Instant::now(),
+            hwnd,
+            follow_monitor,
+            monitor_hz: host::refresh_rate(hwnd),
+            monitor_checked: Instant::now(),
             _tick: tick,
             _frames: frames,
             _activation: activation,
+        }
+    }
+
+    /// Reads the refresh rate of the monitor the window is on now and then: the window draws
+    /// at that rate, and a guest following the host's monitor gets it at its next start.
+    fn follow_monitor_rate(&mut self) {
+        if self.monitor_checked.elapsed() < MONITOR_PERIOD {
+            return;
+        }
+        self.monitor_checked = Instant::now();
+        let hz = host::refresh_rate(self.hwnd);
+        if hz != self.monitor_hz {
+            self.monitor_hz = hz;
+            if let Some(hz) = hz.filter(|_| self.follow_monitor) {
+                virtualmachine_engine::devices::display::set_refresh_rate(hz);
+            }
         }
     }
 
@@ -1199,19 +1232,25 @@ fn window_controls(window: &Window) -> impl IntoElement {
         .child(control("close", "✕", WindowControlArea::Close))
 }
 
-const USAGE: &str = "usage: virtualmachine --machine [--name NAME] [--cdrom image.iso] [--disk image.qcow2] [--memory MB] [--cpus N] [--resolution WxH] [--refresh HZ] [--no-network] [--uefi] [--vars vars.qcow2] [--no-audio] [--share FOLDER] [--clipboard disabled|host-to-guest|guest-to-host|bidirectional] [--graphics virtio-gpu|bochs|vga] [--storage ahci|ide] [--3d]";
+const USAGE: &str = "usage: virtualmachine --machine [--name NAME] [--cdrom image.iso] [--disk image.qcow2] [--disk2 image.qcow2] [--boot auto|cdrom|disk] [--memory MB] [--cpus N] [--resolution WxH] [--refresh HZ] [--no-network] [--mac 52:54:00:12:34:56] [--cable-disconnected] [--forward tcp|udp:HOST-IP:HOST-PORT:GUEST-PORT]... [--uefi] [--vars vars.qcow2] [--no-audio] [--share FOLDER] [--clipboard disabled|host-to-guest|guest-to-host|bidirectional] [--graphics virtio-gpu|bochs|vga] [--storage ahci|ide] [--pointing tablet|ps2] [--serial FILE] [--3d]";
 
 /// The command line.
 struct Arguments {
     name: String,
     cdrom: Option<PathBuf>,
     disk: Option<PathBuf>,
+    /// A second hard disk, after the first.
+    disk2: Option<PathBuf>,
+    boot_order: BootOrder,
     memory_mb: u64,
     cpus: u32,
     resolution: (u32, u32),
     /// The guest monitor's refresh rate; none follows the host's.
     refresh_hz: Option<u32>,
     network: bool,
+    mac: Option<[u8; 6]>,
+    cable_connected: bool,
+    port_forwards: Vec<PortForward>,
     /// Boot OVMF (UEFI) rather than SeaBIOS, its variables in `vars`.
     uefi: bool,
     vars: Option<PathBuf>,
@@ -1223,6 +1262,41 @@ struct Arguments {
     storage: StorageController,
     /// 3D acceleration (virgl) on the virtio GPU.
     virgl: bool,
+    pointing: Pointing,
+    /// Where COM1's output goes; nowhere when none.
+    serial: Option<PathBuf>,
+}
+
+/// `52:54:00:12:34:56`, or the same without separators.
+fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let digits: String = text.chars().filter(|c| !matches!(c, ':' | '-')).collect();
+    if digits.len() != 12 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (index, byte) in mac.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(digits.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    // A multicast address is no card's.
+    (mac[0] & 1 == 0).then_some(mac)
+}
+
+/// `tcp:127.0.0.1:8080:80`: protocol, host address and port, guest port.
+fn parse_forward(text: &str) -> Option<PortForward> {
+    let mut parts = text.split(':');
+    let protocol = match parts.next()? {
+        "tcp" => Protocol::Tcp,
+        "udp" => Protocol::Udp,
+        _ => return None,
+    };
+    let address = parts.next()?.parse().ok()?;
+    let host_port = parts.next()?.parse().ok()?;
+    let guest_port = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some(PortForward {
+        protocol,
+        host: std::net::SocketAddrV4::new(address, host_port),
+        guest_port,
+    })
 }
 
 fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
@@ -1230,11 +1304,16 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
         name: "Machine".into(),
         cdrom: None,
         disk: None,
+        disk2: None,
+        boot_order: BootOrder::Automatic,
         memory_mb: 2048,
         cpus: 1,
         resolution: virtualmachine_engine::devices::display::DEFAULT_RESOLUTION,
         refresh_hz: None,
         network: true,
+        mac: None,
+        cable_connected: true,
+        port_forwards: Vec::new(),
         uefi: false,
         vars: None,
         audio: true,
@@ -1243,6 +1322,8 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
         graphics: Graphics::Bochs,
         storage: StorageController::Ahci,
         virgl: false,
+        pointing: Pointing::UsbTablet,
+        serial: None,
     };
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -1260,6 +1341,32 @@ fn parse_arguments(arguments: Vec<String>) -> Result<Arguments, String> {
             "--no-audio" => parsed.audio = false,
             "--cdrom" => parsed.cdrom = Some(value()?.into()),
             "--disk" => parsed.disk = Some(value()?.into()),
+            "--disk2" => parsed.disk2 = Some(value()?.into()),
+            "--serial" => parsed.serial = Some(value()?.into()),
+            "--cable-disconnected" => parsed.cable_connected = false,
+            "--mac" => {
+                parsed.mac = Some(parse_mac(&value()?).ok_or_else(|| format!("--mac takes a MAC address\n{USAGE}"))?);
+            }
+            "--forward" => {
+                let forward = parse_forward(&value()?)
+                    .ok_or_else(|| format!("--forward takes tcp|udp:HOST-IP:HOST-PORT:GUEST-PORT\n{USAGE}"))?;
+                parsed.port_forwards.push(forward);
+            }
+            "--boot" => {
+                parsed.boot_order = match value()?.as_str() {
+                    "auto" => BootOrder::Automatic,
+                    "cdrom" => BootOrder::CdromFirst,
+                    "disk" => BootOrder::DiskFirst,
+                    _ => return Err(format!("--boot takes auto, cdrom or disk\n{USAGE}")),
+                };
+            }
+            "--pointing" => {
+                parsed.pointing = match value()?.as_str() {
+                    "tablet" => Pointing::UsbTablet,
+                    "ps2" => Pointing::Ps2Mouse,
+                    _ => return Err(format!("--pointing takes tablet or ps2\n{USAGE}")),
+                };
+            }
             "--share" => parsed.share = Some(value()?.into()),
             "--clipboard" => {
                 parsed.clipboard = clipboard::Mode::parse(&value()?)
@@ -1320,7 +1427,9 @@ fn fail(message: &str) -> ! {
 /// Runs one machine in its window until the window closes. `arguments` follow `--machine`.
 pub fn run(arguments: Vec<String>) {
     let arguments = parse_arguments(arguments).unwrap_or_else(|err| fail(&err));
-    if let Some(hz) = arguments.refresh_hz.or_else(host::refresh_rate) {
+    // The window opens on the main monitor; it follows the window afterwards.
+    let follow_monitor = arguments.refresh_hz.is_none();
+    if let Some(hz) = arguments.refresh_hz.or_else(|| host::refresh_rate(None)) {
         virtualmachine_engine::devices::display::set_refresh_rate(hz);
     }
     let firmware = Firmware::find(arguments.uefi, arguments.graphics).unwrap_or_else(|err| fail(&err));
@@ -1335,7 +1444,14 @@ pub fn run(arguments: Vec<String>) {
         memory_mb: arguments.memory_mb,
         cpus: arguments.cpus,
         disk: arguments.disk,
+        disk2: arguments.disk2,
+        boot_order: arguments.boot_order,
         network: arguments.network,
+        mac: arguments.mac,
+        cable_connected: arguments.cable_connected,
+        port_forwards: arguments.port_forwards,
+        pointing: arguments.pointing,
+        serial: arguments.serial,
         uefi_vars: arguments.vars,
         sound: arguments.audio.then(audio::Speaker::open),
         shared_folder: arguments.share.clone(),
@@ -1384,7 +1500,7 @@ pub fn run(arguments: Vec<String>) {
                 ..Default::default()
             };
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| VmWindow::new(machine.clone(), name.clone(), frame_wakes.clone(), window, cx))
+                cx.new(|cx| VmWindow::new(machine.clone(), name.clone(), frame_wakes.clone(), follow_monitor, window, cx))
             });
             if let Err(err) = opened {
                 eprintln!("virtualmachine-vm: cannot open the window: {err}");
@@ -1396,7 +1512,7 @@ pub fn run(arguments: Vec<String>) {
 #[cfg(test)]
 mod tests {
     // Not a glob: GPUI's prelude has its own `test` attribute.
-    use super::{Arguments, Graphics, StorageController, parse_arguments};
+    use super::{Arguments, BootOrder, Graphics, Pointing, Protocol, StorageController, parse_arguments};
 
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {
         parse_arguments(arguments.iter().map(|argument| (*argument).to_owned()).collect())
@@ -1412,6 +1528,30 @@ mod tests {
         assert!(parse(&["--graphics"]).is_err());
         assert!(!parse(&[]).unwrap().virgl);
         assert!(parse(&["--graphics", "virtio-gpu", "--3d"]).unwrap().virgl);
+    }
+
+    #[test]
+    fn network_settings_from_the_command_line() {
+        let parsed = parse(&["--mac", "52:54:00:ab:cd:ef", "--cable-disconnected", "--forward", "tcp:127.0.0.1:2222:22", "--forward", "udp:0.0.0.0:5353:53"]).unwrap();
+        assert_eq!(parsed.mac, Some([0x52, 0x54, 0, 0xAB, 0xCD, 0xEF]));
+        assert!(!parsed.cable_connected);
+        assert_eq!(parsed.port_forwards.len(), 2);
+        assert_eq!((parsed.port_forwards[0].protocol, parsed.port_forwards[0].host.port(), parsed.port_forwards[0].guest_port), (Protocol::Tcp, 2222, 22));
+        assert_eq!(parsed.port_forwards[1].protocol, Protocol::Udp);
+        assert!(parse(&["--mac", "01:00:00:00:00:00"]).is_err(), "multicast");
+        assert!(parse(&["--mac", "52:54:00"]).is_err());
+        assert!(parse(&["--forward", "tcp:localhost:1:2"]).is_err());
+        assert!(parse(&["--forward", "sctp:127.0.0.1:1:2"]).is_err());
+    }
+
+    #[test]
+    fn boot_order_and_pointing_from_the_command_line() {
+        assert_eq!(parse(&[]).unwrap().boot_order, BootOrder::Automatic);
+        assert_eq!(parse(&["--boot", "disk"]).unwrap().boot_order, BootOrder::DiskFirst);
+        assert_eq!(parse(&["--boot", "cdrom"]).unwrap().boot_order, BootOrder::CdromFirst);
+        assert!(parse(&["--boot", "floppy"]).is_err());
+        assert_eq!(parse(&[]).unwrap().pointing, Pointing::UsbTablet);
+        assert_eq!(parse(&["--pointing", "ps2"]).unwrap().pointing, Pointing::Ps2Mouse);
     }
 
     #[test]

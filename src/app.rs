@@ -15,7 +15,7 @@ use crate::monitor::{self, Live, LiveMap};
 use crate::settings::Settings;
 use crate::theme::{Dark, Palette, alpha};
 use crate::ui::{button, gib, icon, icon_button, memory_mb, primary_button, segment, segments, tooltip};
-use crate::vm::{self, Graphics, Machine, Snapshot};
+use crate::vm::{self, Graphics, Machine, SerialPort, Snapshot};
 
 const TITLE_BAR_HEIGHT: f32 = 40.0;
 const SIDEBAR_WIDTH: f32 = 290.0;
@@ -40,6 +40,8 @@ pub struct VirtualMachine {
     selected: Option<String>,
     live: LiveMap,
     form: Option<Entity<VmForm>>,
+    /// Preferences show in place of the machine.
+    preferences: bool,
     panel: Panel,
     search: Entity<InputState>,
     snapshot_name: Entity<InputState>,
@@ -91,6 +93,7 @@ impl VirtualMachine {
             machines,
             live: LiveMap::new(),
             form: None,
+            preferences: false,
             panel: Panel::Snapshots,
             search,
             snapshot_name,
@@ -119,6 +122,7 @@ impl VirtualMachine {
             self.refresh_selected(cx);
         }
         self.form = None;
+        self.preferences = false;
         cx.notify();
     }
 
@@ -286,7 +290,68 @@ impl VirtualMachine {
         });
         self._subscriptions.push(events);
         self.form = Some(form);
+        self.preferences = false;
         cx.notify();
+    }
+
+    /// Lists a machine from elsewhere, picked by its `machine.json`.
+    fn add_existing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Add".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |app, cx| {
+                app.run(cx, move || vm::add_existing(&path), |app, id, cx| {
+                    app.form = None;
+                    app.preferences = false;
+                    app.reload(Some(id), cx);
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Picks the default machine folder; none goes back to `~/VirtualMachine VMs`.
+    fn set_machine_folder(&mut self, pick: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !pick {
+            let mut settings = Settings::load();
+            settings.machine_folder = None;
+            settings.save();
+            self.reload(None, cx);
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |app, cx| {
+                let mut settings = Settings::load();
+                settings.machine_folder = (folder != vm::default_root()).then_some(folder);
+                settings.save();
+                app.reload(None, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -296,7 +361,7 @@ impl VirtualMachine {
         let message = format!("Delete {}?", machine.config.name);
         self.confirm(
             &message,
-            "Its disk, snapshots and settings are deleted for good.",
+            "Its folder, with its disks, snapshots and settings, is deleted for good. Disk images from elsewhere are kept.",
             "Delete",
             window,
             cx,
@@ -361,7 +426,9 @@ impl VirtualMachine {
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = !cx.global::<Dark>().0;
         apply_theme(dark, window, cx);
-        Settings { dark }.save();
+        let mut settings = Settings::load();
+        settings.dark = dark;
+        settings.save();
         cx.notify();
     }
 
@@ -395,6 +462,15 @@ impl VirtualMachine {
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(crate::APP_NAME)),
             )
             .child(drag_area())
+            .child(
+                icon_button("preferences", "app/settings.svg", &p)
+                    .tooltip(tooltip("Preferences"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preferences = true;
+                        this.form = None;
+                        cx.notify();
+                    })),
+            )
             .child(
                 icon_button("theme", if dark { "app/sun.svg" } else { "app/moon.svg" }, &p)
                     .mr_1()
@@ -448,6 +524,21 @@ impl VirtualMachine {
             )
             .child(
                 h_flex()
+                    .id("add-machine")
+                    .mx_2()
+                    .h(px(30.0))
+                    .px_2()
+                    .gap_2()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.hover))
+                    .child(icon("app/folder-open.svg", 15.0, p.text_dim))
+                    .child("Add existing machine")
+                    .on_click(cx.listener(|this, _, window, cx| this.add_existing(window, cx))),
+            )
+            .child(
+                h_flex()
                     .mt_3()
                     .mx_2()
                     .px_2()
@@ -476,7 +567,8 @@ impl VirtualMachine {
     }
 
     fn render_row(&self, machine: &Machine, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.selected.as_deref() == Some(machine.id.as_str()) && self.form.is_none();
+        let selected =
+            self.selected.as_deref() == Some(machine.id.as_str()) && self.form.is_none() && !self.preferences;
         let live = self.live.get(&machine.id);
         let config = &machine.config;
         let id = machine.id.clone();
@@ -652,29 +744,61 @@ impl VirtualMachine {
         };
         // Columns wrap below each other when the window is narrow, instead of running under
         // the side panel.
+        let file_name = |path: &std::path::Path| {
+            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
+        };
+        let allocation = if config.disk_fixed { "fixed" } else { "dynamic" };
+        let disk = format!("{}, {} GB, {allocation}", file_name(&machine.disk()), config.disk_gb);
+        let second_disk = machine
+            .second_disk()
+            .map_or_else(|| "None".to_owned(), |path| format!("{}, {} GB", file_name(&path), config.second_disk_gb));
+        let forwards = match config.port_forwards.len() {
+            0 => "None".to_owned(),
+            1 => "1 rule".to_owned(),
+            rules => format!("{rules} rules"),
+        };
+        let pointer = match config.pointing {
+            vm::Pointing::UsbTablet => "USB tablet, no capture",
+            vm::Pointing::Ps2Mouse => "PS/2 mouse, captured on click",
+        };
+        let description = match config.description.is_empty() {
+            true => "None".to_owned(),
+            false => config.description.clone(),
+        };
+        let serial = match config.serial {
+            SerialPort::Disconnected => "Disconnected".to_owned(),
+            SerialPort::LogFile => file_name(&machine.serial_log()),
+        };
         let left = v_flex()
             .flex_1()
             .min_w(px(DETAILS_COLUMN))
             .gap_4()
+            .child(card("app/settings.svg", "General", &p, [
+                ("Location", machine.dir.display().to_string()),
+                ("Description", description),
+            ]))
             .child(card("app/cpu.svg", "System", &p, [
                 ("Operating system", config.os.label().to_owned()),
                 ("Memory", memory_mb(config.memory_mb)),
                 ("Processors", config.cpus.to_string()),
+                ("Boot order", config.boot_order.label().to_owned()),
                 ("Firmware", if config.uefi { "UEFI" } else { "BIOS" }.to_owned()),
+                ("Serial port", serial),
                 ("Engine", "EngineVM".to_owned()),
                 ("Acceleration", "Windows Hypervisor Platform".to_owned()),
             ]))
             .child(card("app/monitor.svg", "Display", &p, [
                 ("Adapter", adapter),
                 ("Window", "Separate, scales to fit".to_owned()),
-                ("Pointer", "USB tablet, no capture".to_owned()),
+                ("Pointer", pointer.to_owned()),
             ]));
         let right = v_flex()
             .flex_1()
             .min_w(px(DETAILS_COLUMN))
             .gap_4()
             .child(card("app/hard-drive.svg", "Storage", &p, [
-                ("Disk", format!("{} GB", config.disk_gb)),
+                ("Disk", disk),
+                ("Second disk", second_disk),
                 ("Controller", config.storage.label().to_owned()),
                 ("Used on host", gib(machine.disk_used())),
                 ("Optical drive", iso),
@@ -682,6 +806,9 @@ impl VirtualMachine {
             .child(card("app/network.svg", "Network", &p, [
                 ("Mode", if config.network { "NAT" } else { "Disabled" }.to_owned()),
                 ("Adapter", "Intel PRO/1000".to_owned()),
+                ("MAC address", config.mac_address.clone().unwrap_or_else(|| vm::DEFAULT_MAC.to_owned())),
+                ("Cable", if config.cable_connected { "Connected" } else { "Disconnected" }.to_owned()),
+                ("Port forwarding", forwards),
             ]))
             .child(card("app/volume-2.svg", "Audio", &p, [
                 ("Controller", if config.audio { "Intel HD Audio" } else { "Disabled" }.to_owned()),
@@ -699,6 +826,84 @@ impl VirtualMachine {
                     .gap_4()
                     .when_some(live, |this, live| this.child(usage(&live, config.memory_mb, &p)))
                     .child(h_flex().flex_wrap().items_start().gap_4().child(left).child(right)),
+            )
+    }
+
+    /// App-wide settings, as VirtualBox's File > Preferences > General.
+    fn render_preferences(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::of(cx);
+        let folder = vm::root();
+        let custom = folder != vm::default_root();
+        let added = Settings::load().machines.len();
+        v_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .px_8()
+                    .pt_6()
+                    .pb_4()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Preferences"))
+                    .child(div().text_sm().text_color(p.text_dim).child("Settings of VirtualMachine itself, for every machine.")),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .px_8()
+                    .py_5()
+                    .gap_2()
+                    .max_w(px(680.0))
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).pb_2().child("General"))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Default machine folder"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_sm()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(folder.display().to_string()),
+                            )
+                            .child(
+                                button("machine-folder", "app/folder-open.svg", "Change", true, &p)
+                                    .on_click(cx.listener(|this, _, window, cx| this.set_machine_folder(true, window, cx))),
+                            )
+                            .when(custom, |this| {
+                                this.child(button("default-folder", "app/rotate-ccw.svg", "Default", true, &p).on_click(
+                                    cx.listener(|this, _, window, cx| this.set_machine_folder(false, window, cx)),
+                                ))
+                            }),
+                    )
+                    .child(div().text_xs().text_color(p.text_faint).child(format!(
+                        "New machines are made here, and the machines in it are listed. Machines elsewhere stay where they are: Add existing machine lists them again ({added} added so far)."
+                    ))),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .justify_end()
+                    .px_6()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(primary_button("preferences-done", "app/x.svg", "Close", &p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.preferences = false;
+                            cx.notify();
+                        },
+                    ))),
             )
     }
 
@@ -888,10 +1093,11 @@ impl Render for VirtualMachine {
         let p = Palette::of(cx);
         let center = match (&self.form, self.machine().cloned()) {
             (Some(form), _) => form.clone().into_any_element(),
+            (None, _) if self.preferences => self.render_preferences(cx).into_any_element(),
             (None, Some(machine)) => self.render_details(&machine, cx).into_any_element(),
             (None, None) => self.render_empty(cx).into_any_element(),
         };
-        let panel = if self.form.is_none() && self.machine().is_some() {
+        let panel = if self.form.is_none() && !self.preferences && self.machine().is_some() {
             Some(self.render_panel(cx).into_any_element())
         } else {
             None

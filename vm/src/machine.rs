@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use virtualmachine_engine::devices::virtio::{console::Clipboard, gpu::Display, vdagent::ClipboardEvent};
 use virtualmachine_engine::devices::{self, Cdrom, Graphics, Input, Media, PowerButton, Screen};
+use virtualmachine_engine::net::nat::PortForward;
 use virtualmachine_engine::storage::{self, Backend};
 use virtualmachine_engine::{Canceller, Stop, Vm, firmware};
 
@@ -73,8 +74,17 @@ pub struct Setup {
     pub cpus: u32,
     /// A disk image (qcow2 or raw), on the primary master.
     pub disk: Option<PathBuf>,
+    /// A second disk image, on the primary slave (AHCI port 1).
+    pub disk2: Option<PathBuf>,
+    pub boot_order: devices::BootOrder,
     /// A network card behind NAT.
     pub network: bool,
+    pub mac: Option<[u8; 6]>,
+    pub cable_connected: bool,
+    pub port_forwards: Vec<PortForward>,
+    pub pointing: devices::Pointing,
+    /// A file COM1 writes to, made empty at each power-on.
+    pub serial: Option<PathBuf>,
     /// Where a UEFI machine keeps its variables.
     pub uefi_vars: Option<PathBuf>,
     /// An HDA sound card playing to the host's speakers; no card when none.
@@ -246,6 +256,9 @@ fn boot(setup: &Setup, shared: &Shared) -> Result<Stop, String> {
     if let Some(disk) = &setup.disk {
         drives.push((0, 0, Media::Disk(open(disk, false)?)));
     }
+    if let Some(disk) = &setup.disk2 {
+        drives.push((0, 1, Media::Disk(open(disk, false)?)));
+    }
     let disc = match &cdrom {
         Some(iso) => Some(open(iso, true)?),
         None => None,
@@ -258,6 +271,17 @@ fn boot(setup: &Setup, shared: &Shared) -> Result<Stop, String> {
         drives,
         resolution: Some(resolution),
         network: setup.network,
+        mac: setup.mac,
+        cable_disconnected: !setup.cable_connected,
+        port_forwards: setup.port_forwards.clone(),
+        boot_order: setup.boot_order,
+        pointing: setup.pointing,
+        serial: match &setup.serial {
+            Some(path) => Some(
+                devices::Console::to_file(path).map_err(|err| format!("cannot create {}: {err}", path.display()))?,
+            ),
+            None => None,
+        },
         sound: setup.sound.clone().map(|speaker| Box::new(speaker) as Box<dyn devices::hda::AudioOut>),
         shared_folder: setup.shared_folder.clone().map(|folder| (SHARE_TAG.to_owned(), folder)),
         clipboard: Some(setup.clipboard.clone()),

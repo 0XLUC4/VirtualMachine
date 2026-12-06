@@ -248,6 +248,30 @@ pub enum Graphics {
     StandardVga,
 }
 
+/// Which drives the firmware tries first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BootOrder {
+    /// CD/DVD drives first while no disk holds a system, disks first once one does.
+    #[default]
+    Automatic,
+    CdromFirst,
+    DiskFirst,
+}
+
+/// What the guest's pointer is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pointing {
+    /// A USB tablet, absolute: no capture where the guest drives it. A PS/2 mouse stays
+    /// for firmware and systems without USB.
+    #[default]
+    UsbTablet,
+    /// A PS/2 mouse (and VMware's absolute mouse) alone, without the USB controller.
+    Ps2Mouse,
+}
+
+/// The MAC address of the network card when none is given, as QEMU's.
+pub const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+
 /// What goes into a PC besides its chipset.
 #[derive(Default)]
 pub struct PcConfig {
@@ -262,6 +286,14 @@ pub struct PcConfig {
     pub storage: StorageController,
     /// A network card behind NAT, as VirtualBox's default.
     pub network: bool,
+    /// The card's MAC address; `DEFAULT_MAC` when none.
+    pub mac: Option<[u8; 6]>,
+    /// The card reports no link and passes no frames, as an unplugged cable.
+    pub cable_disconnected: bool,
+    /// Host ports forwarded to the guest through the NAT.
+    pub port_forwards: Vec<crate::net::nat::PortForward>,
+    pub boot_order: BootOrder,
+    pub pointing: Pointing,
     /// Where COM1's output goes; nowhere when none.
     pub serial: Option<Console>,
     /// The monitor's native resolution, as its EDID tells; 1024x768 when none.
@@ -290,12 +322,16 @@ fn bootable(media: &mut Media) -> bool {
     disk.read_at(0, &mut sector).is_ok() && sector[510..] == [0x55, 0xAA]
 }
 
-/// Firmware boot order: CD/DVD drives first, so an installer starts on an empty disk; disks
-/// first once one holds a system, so an installed system starts even with its installer
-/// disc still in the drive. Paths are SeaBIOS's: an IDE drive by channel and unit, an AHCI
-/// one by port.
-fn boot_order(drives: &mut [(usize, usize, Media)], storage: StorageController) -> Vec<u8> {
-    let installed = drives.iter_mut().any(|(_, _, media)| bootable(media));
+/// Firmware boot order. Automatic puts CD/DVD drives first, so an installer starts on an
+/// empty disk, and disks first once one holds a system, so an installed system starts even
+/// with its installer disc still in the drive. Paths are SeaBIOS's: an IDE drive by channel
+/// and unit, an AHCI one by port.
+fn boot_order(drives: &mut [(usize, usize, Media)], storage: StorageController, order: BootOrder) -> Vec<u8> {
+    let installed = match order {
+        BootOrder::Automatic => drives.iter_mut().any(|(_, _, media)| bootable(media)),
+        BootOrder::CdromFirst => false,
+        BootOrder::DiskFirst => true,
+    };
     let cdroms = drives
         .iter()
         .filter(|(_, _, media)| matches!(media, Media::Cdrom(_)));
@@ -331,6 +367,11 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
         virgl,
         serial,
         network,
+        mac,
+        cable_disconnected,
+        port_forwards,
+        boot_order: order,
+        pointing,
         sound,
         shared_folder,
         clipboard,
@@ -374,7 +415,7 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
         bus.map_mmio(tpm_id, tpm::BASE..tpm::BASE + tpm::SIZE);
     }
 
-    let order = boot_order(&mut drives, storage);
+    let order = boot_order(&mut drives, storage, order);
     let mut ide = Ide::new(Some(interrupts.clone())).with_dma(dma.clone());
     let mut ahci = (storage == StorageController::Ahci)
         .then(|| ahci::Ahci::new(dma.clone(), Some(interrupts.clone())));
@@ -416,20 +457,25 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
         }
     };
     pci_bus.add(display);
+    // Without the controller on the bus the guest never drives the tablet, and the pointer
+    // goes to the PS/2 mouse.
     let usb = Arc::new(Mutex::new(Uhci::new(dma.clone(), interrupts.clone())));
-    pci_bus.add(Uhci::function(usb.clone()));
+    if pointing == Pointing::UsbTablet {
+        pci_bus.add(Uhci::function(usb.clone()));
+    }
     if let Some(ahci) = &ahci {
         pci_bus.add(ahci::Ahci::function(ahci.clone()));
     }
     let network = network.then(|| {
         let inbox: Inbox = Arc::default();
         let (delivery, bell) = (inbox.clone(), doorbell.clone());
-        let to_network = crate::net::nat::spawn(move |frame| {
+        let mac = mac.unwrap_or(DEFAULT_MAC);
+        let to_network = crate::net::nat::spawn(mac, &port_forwards, move |frame| {
             delivery.lock().unwrap_or_else(|poison| poison.into_inner()).push_back(frame);
             bell.ring();
         });
-        let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-        let card = Arc::new(Mutex::new(e1000::E1000::new(mac, dma.clone(), interrupts.clone(), to_network)));
+        let card = e1000::E1000::new(mac, dma.clone(), interrupts.clone(), to_network).with_cable(!cable_disconnected);
+        let card = Arc::new(Mutex::new(card));
         pci_bus.add(e1000::E1000::function(3, card.clone()));
         (inbox, card)
     });
@@ -513,4 +559,33 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
         gpu,
         clipboard,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::MemoryImage;
+
+    fn drives(installed: bool) -> Vec<(usize, usize, Media)> {
+        let mut sector = vec![0u8; 512];
+        if installed {
+            sector[510..].copy_from_slice(&[0x55, 0xAA]);
+        }
+        let disk = MemoryImage { data: sector, read_only: false };
+        vec![(0, 0, Media::Disk(Box::new(disk))), (Cdrom::CHANNEL, Cdrom::UNIT, Media::Cdrom(None))]
+    }
+
+    /// The first path of the boot order: true when it is the disk.
+    fn disk_first(installed: bool, order: BootOrder) -> bool {
+        let order = boot_order(&mut drives(installed), StorageController::Ide, order);
+        order.starts_with(b"/pci@i0cf8/*@1,1/drive@0/disk@0")
+    }
+
+    #[test]
+    fn boot_order_follows_the_setting() {
+        assert!(!disk_first(false, BootOrder::Automatic), "an empty disk boots the installer");
+        assert!(disk_first(true, BootOrder::Automatic), "an installed disk boots first");
+        assert!(!disk_first(true, BootOrder::CdromFirst));
+        assert!(disk_first(false, BootOrder::DiskFirst));
+    }
 }
