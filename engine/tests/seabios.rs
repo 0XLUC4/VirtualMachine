@@ -205,17 +205,30 @@ fn boots_from_an_el_torito_cd() {
     assert!(log.contains("Booted from the VirtualMachine CD"), "{log}");
 }
 
-/// The CD on AHCI port 2 goes first, before the disk on port 0: the boot order reached
-/// SeaBIOS with AHCI paths.
+/// With an empty disk on port 0, the CD on AHCI port 2 goes first: the installer starts, and
+/// the boot order reached SeaBIOS with AHCI paths.
 #[test]
-fn boots_from_an_ahci_cd_before_its_disk() {
+fn boots_from_an_ahci_cd_before_an_empty_disk() {
+    if !ready() {
+        return;
+    }
+    let ahci = devices::StorageController::Ahci;
+    let empty = devices::Media::Disk(Box::new(MemoryImage { data: vec![0u8; 1 << 20], read_only: false }));
+    let drives = vec![(0, 0, empty), (1, 0, boot_cd())];
+    let log = boot_until_on(ahci, drives, "Booted from the VirtualMachine");
+    assert!(log.contains("Booted from the VirtualMachine CD"), "{log}");
+}
+
+/// Once the disk holds a system, it goes first even with the installer disc still in.
+#[test]
+fn boots_an_installed_ahci_disk_before_its_cd() {
     if !ready() {
         return;
     }
     let ahci = devices::StorageController::Ahci;
     let drives = vec![(0, 0, boot_disk()), (1, 0, boot_cd())];
     let log = boot_until_on(ahci, drives, "Booted from the VirtualMachine");
-    assert!(log.contains("Booted from the VirtualMachine CD"), "{log}");
+    assert!(log.contains("Booted from the VirtualMachine disk"), "{log}");
 }
 
 /// 6 GB: 2 GB below the PCI window, 4 GB from 4 GB up, as the firmware's memory map says.

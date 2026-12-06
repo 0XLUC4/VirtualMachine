@@ -280,17 +280,31 @@ pub struct PcConfig {
     pub tpm: bool,
 }
 
-/// Firmware boot order: CD/DVD drives first, so an installer starts; then disks. Paths are
-/// SeaBIOS's: an IDE drive by channel and unit, an AHCI one by port.
-fn boot_order(drives: &[(usize, usize, Media)], storage: StorageController) -> Vec<u8> {
+/// Whether a disk holds a system: its first sector ends with the boot signature (MBR, and
+/// the protective MBR of GPT disks). A new, empty disk does not.
+fn bootable(media: &mut Media) -> bool {
+    let Media::Disk(disk) = media else {
+        return false;
+    };
+    let mut sector = [0u8; 512];
+    disk.read_at(0, &mut sector).is_ok() && sector[510..] == [0x55, 0xAA]
+}
+
+/// Firmware boot order: CD/DVD drives first, so an installer starts on an empty disk; disks
+/// first once one holds a system, so an installed system starts even with its installer
+/// disc still in the drive. Paths are SeaBIOS's: an IDE drive by channel and unit, an AHCI
+/// one by port.
+fn boot_order(drives: &mut [(usize, usize, Media)], storage: StorageController) -> Vec<u8> {
+    let installed = drives.iter_mut().any(|(_, _, media)| bootable(media));
     let cdroms = drives
         .iter()
         .filter(|(_, _, media)| matches!(media, Media::Cdrom(_)));
     let disks = drives
         .iter()
         .filter(|(_, _, media)| matches!(media, Media::Disk(_)));
-    cdroms
-        .chain(disks)
+    let order: Vec<_> = if installed { disks.chain(cdroms).collect() } else { cdroms.chain(disks).collect() };
+    order
+        .into_iter()
         .map(|&(channel, unit, _)| match storage {
             StorageController::Ide => format!("/pci@i0cf8/*@1,1/drive@{channel}/disk@{unit}"),
             StorageController::Ahci => format!(
@@ -310,7 +324,7 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
     let PcConfig {
         console,
         video_bios,
-        drives,
+        mut drives,
         storage,
         resolution,
         graphics,
@@ -360,7 +374,7 @@ pub fn install_pc(vm: &mut Vm, config: PcConfig) -> Result<Pc> {
         bus.map_mmio(tpm_id, tpm::BASE..tpm::BASE + tpm::SIZE);
     }
 
-    let order = boot_order(&drives, storage);
+    let order = boot_order(&mut drives, storage);
     let mut ide = Ide::new(Some(interrupts.clone())).with_dma(dma.clone());
     let mut ahci = (storage == StorageController::Ahci)
         .then(|| ahci::Ahci::new(dma.clone(), Some(interrupts.clone())));
